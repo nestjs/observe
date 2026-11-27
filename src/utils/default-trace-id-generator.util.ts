@@ -1,5 +1,9 @@
 import { readContextAccessor } from "./context-accessor.util.js";
-import { inboundTraceId, w3cTraceIdOf } from "./trace-context.util.js";
+import {
+  browserTraceId,
+  inboundTraceId,
+  w3cTraceIdOf,
+} from "./trace-context.util.js";
 import { uuidv7 } from "./uuid-v7.util.js";
 
 /**
@@ -17,9 +21,19 @@ export const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export function defaultTraceIdGenerator(req: unknown) {
   if (typeof req === "object" && req !== null && "headers" in req) {
-    const requestId = (req as { headers: Record<string, unknown> }).headers[
-      "x-request-id"
-    ];
+    const headers = (req as { headers: Record<string, unknown> | undefined })
+      .headers;
+    // A page running @nestjs/observe-browser named this trace, so the request
+    // is reported under it and the page and the API it called are one trace
+    // without `openTelemetry`. Ahead of x-request-id, because a mesh or a
+    // router stamps one of its own on every request (Envoy and Heroku's do),
+    // which would otherwise split the two. Nothing else sends what this
+    // accepts - see `browserTraceId`.
+    const fromBrowser = browserTraceId(headers);
+    if (fromBrowser) {
+      return fromBrowser;
+    }
+    const requestId = headers?.["x-request-id"];
     if (typeof requestId === "string" && REQUEST_ID_PATTERN.test(requestId)) {
       return requestId;
     }

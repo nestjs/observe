@@ -277,3 +277,112 @@ describe("openTelemetryTraceIdGenerator", () => {
     expect(openTelemetryTraceIdGenerator({ headers: {} })).toMatch(UUID);
   });
 });
+
+describe("defaultTraceIdGenerator: a trace @nestjs/observe-browser started", () => {
+  // What the browser SDK sends: a UUIDv7 with its dashes dropped, its own
+  // span, sampled, and its tracestate member.
+  const BROWSER_TRACE_ID = "0192f3a1-7c4e-7b21-9a3d-5f0e2c8b1a44";
+  const browserTraceparent = `00-${BROWSER_TRACE_ID.replace(/-/g, "")}-5f0e2c8b1a440001-01`;
+
+  it("names the request after the page's trace", () => {
+    expect(
+      defaultTraceIdGenerator({
+        headers: { traceparent: browserTraceparent, tracestate: "observe=b1" },
+      }),
+    ).toBe(BROWSER_TRACE_ID);
+  });
+
+  it("finds its member anywhere in a tracestate list another vendor added to", () => {
+    for (const tracestate of [
+      "vendor=abc,observe=b1",
+      "observe=b1, rojo=00f067aa0ba902b7",
+      " congo=t61rcWkgMzE ,  observe=b2 ",
+    ]) {
+      expect(
+        defaultTraceIdGenerator({
+          headers: { traceparent: browserTraceparent, tracestate },
+        }),
+      ).toBe(BROWSER_TRACE_ID);
+    }
+  });
+
+  it("takes the page's trace over an x-request-id a mesh stamped", () => {
+    expect(
+      defaultTraceIdGenerator({
+        headers: {
+          "x-request-id": "envoy-7f3a",
+          traceparent: browserTraceparent,
+          tracestate: "observe=b1",
+        },
+      }),
+    ).toBe(BROWSER_TRACE_ID);
+  });
+
+  it("ignores a traceparent without the browser SDK's member, as before", () => {
+    for (const tracestate of [
+      undefined,
+      "",
+      "vendor=abc",
+      "observe=x1",
+      "observe=",
+      "notobserve=b1",
+      "observe=b1x",
+    ]) {
+      const headers: Record<string, unknown> = {
+        traceparent: browserTraceparent,
+      };
+      if (tracestate !== undefined) {
+        headers.tracestate = tracestate;
+      }
+      expect(defaultTraceIdGenerator({ headers })).not.toBe(BROWSER_TRACE_ID);
+      expect(
+        defaultTraceIdGenerator({
+          headers: { ...headers, "x-request-id": "proxy-request-1" },
+        }),
+      ).toBe("proxy-request-1");
+    }
+  });
+
+  it("ignores the member on an id that is not a UUIDv7, which carries no time", () => {
+    for (const traceId of [
+      // A random W3C id, as OpenTelemetry web mints.
+      "4bf92f3577b34da6a3ce929d0e0e4736",
+      // Version 4.
+      "0192f3a17c4e4b219a3d5f0e2c8b1a44",
+      // Version 7 with the wrong variant.
+      "0192f3a17c4e7b217a3d5f0e2c8b1a44",
+    ]) {
+      const minted = defaultTraceIdGenerator({
+        headers: {
+          traceparent: `00-${traceId}-5f0e2c8b1a440001-01`,
+          tracestate: "observe=b1",
+        },
+      });
+      expect(minted).toMatch(UUID);
+      expect(minted.replace(/-/g, "")).not.toBe(traceId);
+    }
+  });
+
+  it("ignores a traceparent the spec would refuse, member or not", () => {
+    for (const traceparent of [
+      browserTraceparent.toUpperCase(),
+      `${browserTraceparent}-extra`,
+      browserTraceparent.replace(/^00/, "ff"),
+      [browserTraceparent, browserTraceparent],
+    ]) {
+      expect(
+        defaultTraceIdGenerator({
+          headers: { traceparent, tracestate: "observe=b1" },
+        }),
+      ).not.toBe(BROWSER_TRACE_ID);
+    }
+  });
+
+  it("is what openTelemetry's generator reads too", () => {
+    expect(
+      openTelemetryTraceIdGenerator({
+        headers: { traceparent: browserTraceparent, tracestate: "observe=b1" },
+      }),
+    ).toBe(BROWSER_TRACE_ID);
+  });
+});
