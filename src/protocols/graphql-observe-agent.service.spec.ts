@@ -1,5 +1,12 @@
 import { ResolverDecoratorHost } from "@nestjs/graphql";
+import { UnauthorizedException } from "@nestjs/common";
 import { AsyncLocalStorage } from "async_hooks";
+import { RequestSnapshot } from "../interfaces/index.js";
+import {
+  CALLER_METADATA_KEY,
+  TRACE_REGISTRY_KEY,
+} from "../observe.constants.js";
+import { OperationTraceRegistry } from "../services/operation-trace.registry.js";
 import { GraphQLObserveAgentService } from "./graphql-observe-agent.service.js";
 
 const QUERY = "query Titles { titles }";
@@ -241,5 +248,221 @@ describe("GraphQLObserveAgentService: the request hooks it shares with the appli
     expect(first.registry.internalStartTraceStep).not.toHaveBeenCalled();
     expect(second.registry.internalStartTraceStep).toHaveBeenCalledOnce();
     expect(host.getOnRequestStartHook()).toBe(application);
+  });
+});
+
+/**
+ * Against a real registry: operations inside a request the HTTP agent
+ * already traces, under the registry key the HTTP agent gave it.
+ */
+function createTracingAgent(graphql: Record<string, unknown> = {}) {
+  const als = new AsyncLocalStorage<Map<string, any>>();
+  const registry = new OperationTraceRegistry(als as never, false);
+  const agent = new GraphQLObserveAgentService(
+    als,
+    { traceIdKey: "traceId", graphql } as never,
+    registry,
+    {} as never,
+    { shouldCapture: () => true } as never,
+    { get: () => undefined } as never,
+    { getProviders: () => [] } as never,
+    { getAllMethodNames: () => [] } as never,
+  );
+  /** A request the HTTP agent opened a trace for, with nothing named yet. */
+  const openRequest = (key: string) => {
+    registry.startTrace(
+      key,
+      {
+        protocol: "http",
+        tags: {},
+        attributes: { method: "POST", originalUrl: "/graphql" },
+      },
+      `public-${key}`,
+    );
+    return new Map<string, unknown>([
+      ["traceId", `public-${key}`],
+      [TRACE_REGISTRY_KEY, key],
+    ]);
+  };
+  const start = (store: Map<string, unknown>, query: string) =>
+    als.run(store, () => agent.onRequestStart({ query }));
+  const end = (
+    store: Map<string, unknown>,
+    state: unknown,
+    errors?: Parameters<typeof agent.onRequestEnd>[0]["errors"],
+  ) => als.run(store, () => agent.onRequestEnd({ state, errors }));
+  return { als, agent, registry, openRequest, start, end };
+}
+
+describe("GraphQLObserveAgentService: graphql.ignore", () => {
+  const ignoreHealth = {
+    ignore: (info: { fieldName: string }) => info.fieldName === "health",
+  };
+
+  it("sets the attributes of an ignored operation all the same", () => {
+    // `ignore` is asked about the field that leads the document, and the
+    // resolvers of the fields behind it run whether or not it matches. What
+    // they read must not depend on the order a client wrote the fields in.
+    const { openRequest, start } = createTracingAgent({
+      ...ignoreHealth,
+      setAttributes: (info: { fieldName: string }) => ({
+        tenant: `led by ${info.fieldName}`,
+      }),
+    });
+    const ignored = openRequest("r1");
+    const recorded = openRequest("r2");
+
+    expect(start(ignored, "{ health tenant }")).toBeUndefined();
+    start(recorded, "{ tenant health }");
+
+    expect(ignored.get("tenant")).toBe("led by health");
+    expect(recorded.get("tenant")).toBe("led by tenant");
+  });
+
+  it("drops the request's trace, so nothing the operation reaches is recorded", () => {
+    const { registry, openRequest, start } = createTracingAgent(ignoreHealth);
+    const store = openRequest("r1");
+
+    expect(start(store, "{ health }")).toBeUndefined();
+
+    expect(registry.hasTrace("r1")).toBe(false);
+    // As on a request `http.ignore` excluded: a provider called now opens
+    // no span.
+    expect(
+      registry.internalStartTraceStep(
+        "r1",
+        "HealthService",
+        "check",
+        undefined,
+      ),
+    ).toBeUndefined();
+  });
+
+  it("keeps a trace something named before the ignored operation started", () => {
+    const { registry, openRequest, start } = createTracingAgent(ignoreHealth);
+    // A route handler that runs the operation in-process.
+    const routed = openRequest("r1");
+    registry.addRouteMetadataToTrace("r1", "GET" as never, "/status");
+    // A batch a recorded operation leads.
+    const batched = openRequest("r2");
+    start(batched, "{ orders }");
+
+    expect(start(routed, "{ health }")).toBeUndefined();
+    expect(start(batched, "{ health }")).toBeUndefined();
+
+    expect(registry.hasTrace("r1")).toBe(true);
+    expect(registry.hasTrace("r2")).toBe(true);
+  });
+});
+
+/**
+ * Apollo runs the operations of a batched HTTP request at once, in the one
+ * async store that request has, and ends them in any order.
+ */
+describe("GraphQLObserveAgentService: a batched request", () => {
+  /** What graphql hands the end hook for a resolver that threw `error`. */
+  const failedWith = (error: Error) => [
+    { message: error.message, path: ["field"], originalError: error },
+  ];
+
+  /** Ends the request as the HTTP agent does, with graphql's 200. */
+  const shipped = async (registry: OperationTraceRegistry, key: string) => {
+    registry.endTrace(key, { statusCode: 200 });
+    return (await registry.pluckSnapshot(key)) as RequestSnapshot;
+  };
+
+  it("records its operations side by side, each a root span", async () => {
+    const { registry, openRequest, start, end } = createTracingAgent();
+    const store = openRequest("r1");
+
+    const states = ["{ first }", "{ second }", "{ third }"].map((query) =>
+      start(store, query),
+    );
+    // Only the last one fails. Nested under the others, it was on no root
+    // span, and the request was reported as a success.
+    end(store, states[0]);
+    end(store, states[1]);
+    end(store, states[2], failedWith(new Error("deliberate")));
+    const snapshot = await shipped(registry, "r1");
+
+    expect(snapshot.traces.map((span) => span.methodKey)).toEqual([
+      "first",
+      "second",
+      "third",
+    ]);
+    expect(snapshot.traces.every((span) => !span.children?.length)).toBe(true);
+    expect(snapshot.attributes?.statusCode).toBe(500);
+    expect(snapshot.error?.message).toBe("deliberate");
+  });
+
+  it.each([
+    ["the order they started in", [0, 1]],
+    ["the other order", [1, 0]],
+  ])(
+    "reports the status of the failure it reports the error of, ended in %s",
+    async (_order, endOrder) => {
+      const { registry, openRequest, start, end } = createTracingAgent();
+      const store = openRequest("r1");
+      const failures = [
+        new Error("the database is down"),
+        new UnauthorizedException("sign in first"),
+      ];
+
+      const states = ["{ first }", "{ second }"].map((query) =>
+        start(store, query),
+      );
+      for (const index of endOrder) {
+        end(store, states[index], failedWith(failures[index]));
+      }
+      const snapshot = await shipped(registry, "r1");
+
+      expect(snapshot.error?.message).toBe("the database is down");
+      expect(snapshot.attributes?.statusCode).toBe(500);
+    },
+  );
+
+  it.each([
+    ["the order they started in", [0, 1]],
+    ["the other order", [1, 0]],
+  ])(
+    "leaves the store naming an operation still open, ended in %s",
+    (_order, endOrder) => {
+      const { openRequest, start, end } = createTracingAgent();
+      const store = openRequest("r1");
+      // Whatever named the request before the batch: a middleware's span.
+      store.set(CALLER_METADATA_KEY, "outer");
+
+      const states = ["{ first }", "{ second }"].map(
+        (query) => start(store, query) as unknown as { spanId: string },
+      );
+      end(store, states[endOrder[0]]);
+
+      // The one still running reaches a provider after the other ended, and
+      // its call belongs under it - not at the root, nor under an ended span.
+      expect(store.get(CALLER_METADATA_KEY)).toBe(states[endOrder[1]].spanId);
+
+      end(store, states[endOrder[1]]);
+      expect(store.get(CALLER_METADATA_KEY)).toBe("outer");
+    },
+  );
+
+  it("nests an operation started inside a span's own store", async () => {
+    // A provider that runs an operation in-process: its span's store is a
+    // copy of the request's, and the operation really is its callee.
+    const { registry, openRequest, start, end } = createTracingAgent();
+    const store = openRequest("r1");
+    const outer = start(store, "{ report }") as unknown as { spanId: string };
+    const callee = new Map(store);
+
+    const inner = start(callee, "{ orders }");
+    end(callee, inner);
+    end(store, outer);
+    const snapshot = await shipped(registry, "r1");
+
+    expect(snapshot.traces).toHaveLength(1);
+    expect(snapshot.traces[0].children?.map((span) => span.methodKey)).toEqual([
+      "orders",
+    ]);
+    expect(callee.get(CALLER_METADATA_KEY)).toBe(outer.spanId);
   });
 });

@@ -1,5 +1,7 @@
 import { Reflector } from "@nestjs/core";
 import { AsyncLocalStorage } from "async_hooks";
+import { X509Certificate } from "node:crypto";
+import { Stream } from "node:stream";
 import { types } from "node:util";
 import { OperationTraceRegistry } from "../services/operation-trace.registry.js";
 import { KeyOf } from "../types/key-of.type.js";
@@ -7,6 +9,9 @@ import {
   CALLER_METADATA_KEY,
   TRACE_REGISTRY_KEY,
 } from "../observe.constants.js";
+import { copyStore } from "../utils/store-copy.util.js";
+import { rewriteStackFrames } from "../utils/error-stack.util.js";
+import { registerRawReceiver } from "./raw-receiver.js";
 
 /**
  * Stand-in "class name" for instrumented standalone functions. Unlike methods,
@@ -108,6 +113,70 @@ function isMongoDriverHandle(instance: object): boolean {
 }
 
 /**
+ * Whether an instance is data and nothing else: an object literal, a
+ * null-prototype record or an array with no function and no accessor among
+ * its own members - the options object or list behind a `useValue`, or what a
+ * `useFactory` returns.
+ *
+ * It has no method of its own to trace, and a proxy around it breaks what the
+ * value itself supports: the structured clone algorithm consults no trap and
+ * refuses a proxy whatever its target is, so `structuredClone`, `postMessage`,
+ * `workerData` and `v8.serialize` all threw on an injected options object.
+ * What it inherits from `Object` or `Array` (`columns.map`) is no longer
+ * traced either.
+ *
+ * Members are read as descriptors, so no getter runs here; an accessor may
+ * hand out a function, and so counts as one. A proxy is never data: it
+ * answers these questions with its traps - a nestjs-cls proxy provider reads
+ * as `{}` until a request resolves it - and could not be cloned to begin with.
+ */
+function isPlainData(instance: object): boolean {
+  if (types.isProxy(instance)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(instance);
+  if (
+    proto !== null &&
+    proto !== Object.prototype &&
+    proto !== Array.prototype
+  ) {
+    return false;
+  }
+  for (const key of Reflect.ownKeys(instance)) {
+    const own = Reflect.getOwnPropertyDescriptor(instance, key);
+    if (
+      own === undefined ||
+      own.get !== undefined ||
+      own.set !== undefined ||
+      typeof own.value === "function"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether an instance is a key or a certificate of `node:crypto`: a
+ * `KeyObject`, a Web Crypto `CryptoKey` or an `X509Certificate`.
+ *
+ * Node recognises each by a brand of its own (`#slots in key`, an internal
+ * slot) wherever one is handed in as an argument - to `createHmac`, `sign`,
+ * `subtle.sign`, `cert.checkIssued`, and through them `jsonwebtoken` - and no
+ * proxy carries it, so an injected key failed every call it was given to
+ * ("The "key" argument must be of type ... KeyObject"). Its methods run
+ * against the raw instance either way; handed out as a proxy, it is no longer
+ * the object Node made.
+ */
+function isCryptoHandle(instance: object): boolean {
+  return (
+    types.isKeyObject(instance) ||
+    types.isCryptoKey(instance) ||
+    instance instanceof X509Certificate
+  );
+}
+
+/**
  * Library classes traced only in part, each with a method only it has, which
  * tells it from an application's own class of the same name - `ValidationPipe`
  * is what Nest's documentation calls the pipe it has readers write themselves,
@@ -122,6 +191,21 @@ function isMongoDriverHandle(instance: object): boolean {
  * - `@nestjs/config`'s `ConfigService` keeps what an application calls. Each
  *   `get` made four or five more spans of its private helpers - 2.7M of its
  *   4.6M a day, in 220 projects.
+ * - `@nestjs/throttler`'s `ThrottlerGuard` keeps `canActivate`, and its
+ *   in-memory `ThrottlerStorageService` nothing. Per named throttler, every
+ *   request made 19 more spans: `resolveValue` and `toNumber` three times
+ *   each, `handleRequest`, `getRequestResponse`, `setResponseHeader` three
+ *   times, and `increment` with seven calls of the store's helpers - with
+ *   `shouldSkip`, 40 a request for two throttlers where one is kept now. They
+ *   were in 61 to 77 of 187 active projects, about 1.5M a week, and up to ~50
+ *   of the events a health-check-only app was billed for each probe.
+ *   The store is a `Map` and a timer: `increment` does no I/O, so its time is
+ *   all in the `canActivate` span already. A store that does, such as a Redis
+ *   one, is another class and keeps its own spans and its client's.
+ *
+ *   An application's subclass - a `GqlThrottlerGuard` overriding
+ *   `getRequestResponse`, a guard overriding `getTracker` or `shouldSkip` -
+ *   keeps a span for each method it overrides.
  *
  * Folding cannot reach any of them (`collapseRepeatedSpans`), because each
  * repeats only a few times under its parent.
@@ -153,17 +237,43 @@ const PARTLY_TRACED_CLASSES = new Map<
       traced: new Set(["get", "getOrThrow", "set", "setEnvFilePaths"]),
     },
   ],
+  // `throwThrottlingException` is on every ThrottlerGuard from 4.x to 6.8,
+  // and `fireHitCount` on every ThrottlerStorageService since 6.0, which
+  // covers every release that supports Nest 11 and 12.
+  [
+    "ThrottlerGuard",
+    {
+      marker: "throwThrottlingException",
+      traced: new Set(["canActivate"]),
+    },
+  ],
+  ["ThrottlerStorageService", { marker: "fireHitCount", traced: new Set() }],
 ]);
 
-/** The methods a prototype's class keeps traced, if it is one of those. */
+/**
+ * The methods a prototype's class keeps traced, if it is one of those.
+ *
+ * The marker has to be the class's own, and new with it. A subclass an
+ * application names after the class it extends (`import { ValidationPipe as
+ * NestValidationPipe }`) inherits the marker, or overrides it, and is still
+ * the application's: taken for the library's, its methods were handed out
+ * unwrapped, and one that reads a private member (`this.#x`) threw on the
+ * proxy it then ran against.
+ */
 function partlyTracedMethodsOf(proto: object): ReadonlySet<string> | null {
   const candidate = proto as Record<string, unknown>;
   const entry = PARTLY_TRACED_CLASSES.get(
     (candidate.constructor as { name?: string } | undefined)?.name ?? "",
   );
-  return entry !== undefined && typeof candidate[entry.marker] === "function"
-    ? entry.traced
-    : null;
+  if (
+    entry === undefined ||
+    !Object.hasOwn(proto, entry.marker) ||
+    typeof candidate[entry.marker] !== "function"
+  ) {
+    return null;
+  }
+  const parent: object | null = Object.getPrototypeOf(proto);
+  return parent === null || !(entry.marker in parent) ? entry.traced : null;
 }
 
 /** Whether an instance is one of those classes, or extends one. */
@@ -312,7 +422,13 @@ export function createInstanceDecorator<T extends Record<string, unknown>>(
       ) => {
         try {
           const result = call(thisArg, args);
-          if (result instanceof Promise) {
+          // Only a promise with the native `then` is chained or watched. A
+          // `then` the promise brought itself is the caller's to call: on a
+          // lazy promise (`p-lazy`, a postgres.js query) that call is what
+          // starts the work, and the caller may never make it. Such a
+          // promise is handed back like any other thenable, and its span
+          // ends with the call.
+          if (result instanceof Promise && hasNativeThen(result)) {
             // Closing the span is a side effect: a registry failure must
             // leave the caller with the value or rejection it would have
             // seen without the span.
@@ -339,8 +455,8 @@ export function createInstanceDecorator<T extends Record<string, unknown>>(
             // rejected where those handlers do not reach: dropped by the
             // caller, it was an unhandled rejection, and under Node's default
             // it ended a process that handled the failure. Handed back, it
-            // also keeps what it carries beyond its value (`json()` on a
-            // `got` request, `kill()` on an `execa` child, a subclass).
+            // also keeps what it carries beyond its value (`kill()` on an
+            // `execa` child, a subclass that keeps the native `then`).
             // Watching marks it handled, so a rejection nobody handles no
             // longer raises `unhandledRejection`; the span still records it.
             result.then(settled, (err) =>
@@ -399,9 +515,10 @@ export function createInstanceDecorator<T extends Record<string, unknown>>(
 
         // Everything the caller's context holds, with this span as the caller
         // of whatever it calls. A copy, so the caller's context still names
-        // the caller once this call returns.
-        const spanStore = new Map(store);
-        spanStore.set(CALLER_METADATA_KEY, newStepId);
+        // the caller once this call returns. Only the caller is the span's
+        // own: an attribute set in the call is written through to the
+        // caller's context too - see `copyStore`.
+        const spanStore = copyStore(store!, [CALLER_METADATA_KEY, newStepId]);
         return als.run(
           spanStore,
           callTraced,
@@ -476,16 +593,31 @@ export function createInstanceDecorator<T extends Record<string, unknown>>(
     let slotBacked: boolean;
     let bareBuiltIn: boolean;
     let partlyTraced: boolean;
+    let nodeStream: boolean;
+    let classInstance: boolean;
     try {
       // Inspected here, inside the guard, for the same reason as the checks
       // below: reading a provider's constructor can run a trap that throws.
-      if (isFrameworkNoise(instance)) {
+      //
+      // A frozen object is handed back as it is: a proxy has to answer a read
+      // of each of its members with the member itself, so there is nothing
+      // it could trace - see `isReadOnlyDataProperty`. So is plain data, which
+      // has nothing to trace and which a proxy keeps from being cloned, and
+      // a key or certificate of Node's own.
+      if (
+        isFrameworkNoise(instance) ||
+        Object.isFrozen(instance) ||
+        isPlainData(instance) ||
+        isCryptoHandle(instance)
+      ) {
         return instance;
       }
-      hasPrivateMembers = usesNativePrivateMembers(instance);
+      hasPrivateMembers = usesPrivateMembers(instance);
       slotBacked = isSlotBackedBuiltIn(instance);
       bareBuiltIn = slotBacked && isNativeFunction(instance.constructor);
       partlyTraced = extendsPartlyTracedClass(instance);
+      nodeStream = isNodeStream(instance);
+      classInstance = isClassInstance(instance);
     } catch {
       // Reading the prototype ran a trap that threw (nestjs-cls proxy
       // providers do this outside a CLS context). An instance that cannot be
@@ -504,7 +636,16 @@ export function createInstanceDecorator<T extends Record<string, unknown>>(
 
     // Slot-backed subclasses share the private-member trade-off: methods run
     // against the raw instance so the natives they inherit keep working.
-    const requiresRawReceiver = hasPrivateMembers || slotBacked;
+    //
+    // So does a Node stream, for what it is fed by. The HTTP parser, zlib, a
+    // socket's handle or the generator behind `Readable.from` holds the raw
+    // stream and emits on it, and Node tells a stream's listeners apart by
+    // identity: the async iterator's "readable" listener compares its `this`
+    // with the stream the iterator was made on. Made on the proxy by a traced
+    // call, it never woke up, so `for await` over an injected request body
+    // hung - and threw "callback is not a function" outside any request,
+    // ending the process, once the client closed its socket.
+    const requiresRawReceiver = hasPrivateMembers || slotBacked || nodeStream;
 
     // eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
     const methodRefsCache = new WeakMap<object, Function>();
@@ -512,6 +653,10 @@ export function createInstanceDecorator<T extends Record<string, unknown>>(
     // constructors and callable objects.
     // eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
     const passedThrough = new WeakSet<Function>();
+    // And the instance's own functions, see the `get` trap.
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
+    const ownFunctions = new WeakSet<Function>();
+    const ownFunctionsPassThrough = classInstance && !requiresRawReceiver;
     const proxy: object = new Proxy(instance, {
       // Runs for every property read through the proxy - each `this.field`
       // and `this.dependency.method` inside a traced call - so the common
@@ -532,6 +677,16 @@ export function createInstanceDecorator<T extends Record<string, unknown>>(
           return attributeValue;
         }
 
+        // A member the instance can never change is handed out as it is and
+        // runs untraced: the engine accepts no other answer. Asked ahead of
+        // both caches, which go by the function: the same one may also sit
+        // under a writable key, and an instance can be frozen after its
+        // method was wrapped.
+        const own = Reflect.getOwnPropertyDescriptor(target, prop);
+        if (isReadOnlyDataProperty(own)) {
+          return attributeValue;
+        }
+
         // When "originalMethod" is already proxied, return the cached version
         const cached = methodRefsCache.get(attributeValue);
         if (cached) {
@@ -539,6 +694,32 @@ export function createInstanceDecorator<T extends Record<string, unknown>>(
         }
         if (passedThrough.has(attributeValue)) {
           return attributeValue;
+        }
+
+        // A function a class instance holds itself - an arrow-function field,
+        // a method its constructor bound, a callback it stored - was made with
+        // the raw instance in hand, and the class compares it by identity
+        // from code that never reads it through the proxy. mssql's
+        // `Transaction` adds `this._abort` to the pooled connection in
+        // `_begin` and removes it inside `_abort`, an arrow function whose
+        // `this` is the raw instance: wrapped, the listener stayed, and the
+        // next rollback on that connection ended the process. Such a function
+        // is handed out as it is, and gets no span of its own.
+        //
+        // Remembered apart from `passedThrough` and honoured only for a read
+        // of an own property, so the same function read under a prototype
+        // name is still a method. Not for a class whose methods run against
+        // the raw instance: those never read their functions through here,
+        // and a plain function it holds relies on the wrapper for that
+        // receiver.
+        if (own !== undefined && ownFunctionsPassThrough) {
+          if (ownFunctions.has(attributeValue)) {
+            return attributeValue;
+          }
+          if (isInstanceOwnFunction(target, prop, attributeValue)) {
+            ownFunctions.add(attributeValue);
+            return attributeValue;
+          }
         }
 
         const shouldProxy =
@@ -636,7 +817,30 @@ export function createInstanceDecorator<T extends Record<string, unknown>>(
         methodRefsCache.set(attributeValue, wrapped);
         return wrapped;
       },
+      // An assignment made on the provider runs a setter against the raw
+      // instance, as a read runs a getter: one that writes `this.#x` threw
+      // "Cannot write private member" with the proxy as `this`. Only for the
+      // classes whose methods get the raw instance; an object that inherits
+      // from the proxy assigns to itself, as it would without it.
+      ...(requiresRawReceiver && {
+        set: (
+          target: object,
+          prop: string | symbol,
+          value: unknown,
+          receiver: unknown,
+        ) =>
+          receiver === proxy
+            ? Reflect.set(target, prop, value)
+            : Reflect.set(target, prop, value, receiver),
+      }),
     });
+    // The raw instance only reaches the methods read through the proxy. A
+    // caller that reads one off the class prototype and applies it to the
+    // proxy - as `@nestjs/graphql` does with a resolver's - has to be handed
+    // the instance, and finds it through `rawReceiverOf`.
+    if (requiresRawReceiver) {
+      registerRawReceiver(proxy, instance);
+    }
     return proxy;
   };
 
@@ -649,6 +853,101 @@ export function createInstanceDecorator<T extends Record<string, unknown>>(
     }
     return instance;
   };
+}
+
+/**
+ * Whether a property is an own data property that is neither writable nor
+ * configurable: what `Object.freeze` makes of every member, and what
+ * `Object.defineProperty(obj, key, { value })` creates by default.
+ *
+ * A proxy's `get` trap has to answer a read of such a property with the
+ * target's own value. The engine compares the two after the trap returns and
+ * throws a TypeError when they differ ("'get' on proxy: property ... is a
+ * read-only and non-configurable data property on the proxy target but the
+ * proxy did not return its actual value"), so a traced wrapper in its place
+ * failed the read itself, before anything was called.
+ *
+ * A method found on the prototype has no own descriptor, so a class instance
+ * keeps its spans.
+ */
+function isReadOnlyDataProperty(own: PropertyDescriptor | undefined): boolean {
+  return (
+    own !== undefined && own.configurable === false && own.writable === false
+  );
+}
+
+/**
+ * Whether an instance was built by a class, or anything else that hands it a
+ * prototype of its own - as opposed to an object literal, a null-prototype
+ * object, an ES module namespace or an array, whose own functions are the
+ * methods a caller means to trace, and which have no constructor that could
+ * have kept a reference to one of them.
+ */
+function isClassInstance(instance: object): boolean {
+  const proto: unknown = Object.getPrototypeOf(instance);
+  return (
+    proto !== null && proto !== Object.prototype && !Array.isArray(instance)
+  );
+}
+
+/**
+ * Whether a function an instance holds as an own property is the instance's
+ * own, rather than a method of its class held a second time.
+ *
+ * Not when the prototype chain holds that very function, under any name
+ * (`this.build = this.render`): it is a method, and one wrapper stands in for
+ * it whichever name it is read by. Nor when the class has a method of the
+ * same name that carries metadata (`this.create = this.create.bind(this)` in
+ * a controller): Nest reads such a handler off the instance, and unwrapped, a
+ * request it served without calling anything else had no span, and was
+ * dropped for it.
+ *
+ * Read as descriptors, so no getter runs; asked once per function, since the
+ * answer is kept.
+ */
+function isInstanceOwnFunction(
+  instance: object,
+  prop: string | symbol,
+  fn: unknown,
+): boolean {
+  for (
+    let proto: object | null = Object.getPrototypeOf(instance);
+    proto !== null && proto !== Object.prototype;
+    proto = Object.getPrototypeOf(proto)
+  ) {
+    const sameName = Reflect.getOwnPropertyDescriptor(proto, prop)?.value;
+    if (
+      typeof sameName === "function" &&
+      Reflect.getMetadataKeys(sameName).length > 0
+    ) {
+      return false;
+    }
+    for (const key of Reflect.ownKeys(proto)) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(proto, key);
+      if (
+        descriptor?.value === fn ||
+        descriptor?.get === fn ||
+        descriptor?.set === fn
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether `promise.then` is the native method: no override on a subclass, no
+ * `then` of the promise's own. Calling the native one only registers the
+ * callbacks; calling anything else runs code the promise brought with it.
+ */
+function hasNativeThen(promise: Promise<unknown>): boolean {
+  try {
+    return promise.then === Promise.prototype.then;
+  } catch {
+    // A `then` getter that throws: nothing to watch it by.
+    return false;
+  }
 }
 
 /** Runs span bookkeeping whose failure must not reach the caller. */
@@ -703,20 +1002,18 @@ function relabelProxyFrame(
     ) {
       return;
     }
-    const stack: unknown = err.stack;
-    if (typeof stack !== "string") {
-      return;
-    }
     // `async` prefixes the type name on frames resumed from an await. Spaces
     // and tabs only after the newline, not `\s`: a newline matched there too,
     // and a message of newlines then rescanned the run after each one.
     const frame = new RegExp(
       `(\\n[ \\t]*at (?:async )?)Proxy\\.${escapeRegExp(methodName)}\\b`,
     );
-    if (!frame.test(stack)) {
-      return;
-    }
-    err.stack = stack.replace(frame, `$1${className}.${methodName}`);
+    // Not `err.stack` read and assigned back: that read would fix the
+    // error's message in its stack, whatever a caller does to the message
+    // afterwards - see `readStack`.
+    rewriteStackFrames(err, (stack) =>
+      stack.replace(frame, `$1${className}.${methodName}`),
+    );
   } catch {
     // Left as it is.
   }
@@ -811,6 +1108,9 @@ function isCallableObject(fn: AnyFunction): boolean {
  * `%TypedArray%.prototype` (reached via `Uint8Array`'s parent) covers every
  * typed array - and, through it, Node's `Buffer`. `Array` is deliberately
  * absent: its methods are generic and proxy-safe.
+ *
+ * The `Intl` services are read off the namespace instead of being spelled
+ * out, see `intlServicePrototypes()`.
  */
 const SLOT_BACKED_PROTOTYPES = new Set<object>([
   Map.prototype,
@@ -828,7 +1128,35 @@ const SLOT_BACKED_PROTOTYPES = new Set<object>([
   WeakRef.prototype,
   FinalizationRegistry.prototype,
   Object.getPrototypeOf(Uint8Array.prototype) as object,
+  ...intlServicePrototypes(),
 ]);
+
+/**
+ * Prototypes of the `Intl` services (`NumberFormat`, `DateTimeFormat`,
+ * `Collator`, `PluralRules`, `Locale`, ...). Their methods, and the `format`
+ * and `compare` accessors that hand out a bound function, read
+ * `[[InitializedNumberFormat]]` and the like off their receiver, so a
+ * formatter registered as a provider threw "called on incompatible receiver"
+ * on its first use.
+ *
+ * Which services there are depends on the runtime - `DurationFormat` only
+ * arrived in Node 23, and a Node built without ICU has no `Intl` at all - so
+ * the constructors are collected from the namespace. Its plain functions
+ * (`getCanonicalLocales`, `supportedValuesOf`) have no `prototype`.
+ */
+function intlServicePrototypes(): object[] {
+  if (typeof Intl === "undefined") {
+    return [];
+  }
+  return Object.getOwnPropertyNames(Intl).flatMap((name) => {
+    const service: unknown = Reflect.get(Intl, name);
+    const prototype: unknown =
+      typeof service === "function" ? service.prototype : undefined;
+    return typeof prototype === "object" && prototype !== null
+      ? [prototype]
+      : [];
+  });
+}
 
 /**
  * Whether the instance's prototype chain passes through a slot-backed
@@ -844,6 +1172,32 @@ function isSlotBackedBuiltIn(instance: object): boolean {
     proto = Object.getPrototypeOf(proto);
   }
   return false;
+}
+
+/**
+ * Whether an instance is a Node stream: a `Readable`, `Writable` or anything
+ * built on them (an `IncomingMessage`, a socket, a zlib or file stream), and
+ * the legacy `Stream` under an `OutgoingMessage`.
+ *
+ * Matched by shape as well as by class: `readable-stream` is the same code
+ * published to npm, its current major no longer extends Node's `Stream`, and
+ * its async iterator makes the same identity check. The state object is what
+ * every copy's methods reach for first.
+ */
+function isNodeStream(instance: object): boolean {
+  if (instance instanceof Stream) {
+    return true;
+  }
+  const candidate = instance as {
+    _readableState?: unknown;
+    _writableState?: unknown;
+  };
+  return (
+    (typeof candidate._readableState === "object" &&
+      candidate._readableState !== null) ||
+    (typeof candidate._writableState === "object" &&
+      candidate._writableState !== null)
+  );
 }
 
 /**
@@ -867,12 +1221,29 @@ function isNativeFunction(fn: unknown): boolean {
   }
 }
 
-// eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
-const privateMemberCache = new WeakMap<Function, boolean>();
+const privateMemberCache = new WeakMap<object, boolean>();
 
 /**
- * Whether any class in the instance's prototype chain declares native private
- * members (`#field`, `#method()`).
+ * What a compiler leaves of `#name` when the target is below ES2022: the
+ * member moves into a `WeakMap` or `WeakSet` keyed by the instance, and every
+ * access goes through a helper that checks its receiver against it. That is
+ * the same brand check, with no `#` left in the class source.
+ *
+ * Covers the helpers of tsc and tslib (`__classPrivateFieldGet`), Babel and
+ * oxc (`_classPrivateFieldGet2`, `_assertClassBrand`), SWC
+ * (`_class_private_field_get`) and esbuild (`__privateGet`). Matched anywhere
+ * in a name, since an imported helper is reached through a namespace or under
+ * a numbered alias (`tslib_1.__classPrivateFieldGet`). Not the loose-mode
+ * helpers of Babel and SWC (`_classPrivateFieldLooseBase`): loose mode keeps
+ * the member on the instance under a string key, which reads through the
+ * proxy like any other property.
+ */
+const COMPILED_PRIVATE_MEMBER =
+  /classPrivate(?:Field|Method|Getter|Setter)(?!Loose)|assertClassBrand|class_private_(?:field|method)_(?!loose)|__private(?:Get|Set|Add|Method|In|Wrapper)\b/;
+
+/**
+ * Whether any class in the instance's prototype chain declares private
+ * members (`#field`, `#method()`), native or compiled away.
  *
  * Detection reads the class source: private members can only be touched from
  * inside the lexical class body, so a class whose text contains no `#name`
@@ -880,34 +1251,72 @@ const privateMemberCache = new WeakMap<Function, boolean>();
  * false-positive, which merely selects the raw-instance receiver - every call
  * still works, only nested self-call spans are lost - so the cheap test is
  * safe to lean on.
+ *
+ * A compiled class is told by its helper calls, under the same trade-off:
+ * they stay in the class body, where the `#name` was. A `WeakMap` keyed by
+ * `this` that an application writes by hand leaves no such trace, and is not
+ * covered.
  */
-function usesNativePrivateMembers(instance: object): boolean {
+function usesPrivateMembers(instance: object): boolean {
   let proto: object | null = Object.getPrototypeOf(instance);
   while (proto && proto !== Object.prototype) {
-    const ctor = proto.constructor;
-    if (typeof ctor === "function" && ctor !== Object) {
-      let hasPrivate = privateMemberCache.get(ctor);
-      if (hasPrivate === undefined) {
-        hasPrivate = declaresPrivateMembers(ctor);
-        privateMemberCache.set(ctor, hasPrivate);
-      }
-      if (hasPrivate) {
-        return true;
-      }
+    let hasPrivate = privateMemberCache.get(proto);
+    if (hasPrivate === undefined) {
+      hasPrivate = prototypeUsesPrivateMembers(proto);
+      privateMemberCache.set(proto, hasPrivate);
+    }
+    if (hasPrivate) {
+      return true;
     }
     proto = Object.getPrototypeOf(proto);
   }
   return false;
 }
 
+/**
+ * Whether the class a prototype belongs to declares native private members.
+ *
+ * `constructor` leads to that class only while it is the one the class
+ * definition put there, which is when its `prototype` is this very object. A
+ * helper that mixes classes in by copying the own properties of their
+ * prototypes - the TypeScript handbook's `applyMixins`, ioredis's
+ * `applyMixin` - copies `constructor` along, and the receiving prototype then
+ * names the last class mixed in, whose source says nothing about the one
+ * being inspected. That one's own body can no longer be reached from here,
+ * but its methods and accessors can: each one's text is a part of the class
+ * body, and a brand check made on `this` shows in it.
+ */
+function prototypeUsesPrivateMembers(proto: object): boolean {
+  const ctor: unknown = Object.hasOwn(proto, "constructor")
+    ? (Object.getOwnPropertyDescriptor(proto, "constructor")?.value as unknown)
+    : undefined;
+  if (typeof ctor === "function" && ctor.prototype === proto) {
+    return ctor !== Object && declaresPrivateMembers(ctor);
+  }
+  return Reflect.ownKeys(proto).some((key) => {
+    if (key === "constructor") {
+      return false;
+    }
+    // Read as descriptors, so that no getter runs.
+    const descriptor = Reflect.getOwnPropertyDescriptor(proto, key);
+    return [descriptor?.value, descriptor?.get, descriptor?.set].some(
+      (member) =>
+        typeof member === "function" && declaresPrivateMembers(member),
+    );
+  });
+}
+
 // eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
-function declaresPrivateMembers(ctor: Function): boolean {
+function declaresPrivateMembers(fn: Function): boolean {
   try {
+    const source = Function.prototype.toString.call(fn);
     // `#` starting a private name is never preceded by an identifier
     // character; `obj.#x` and `#x in obj` and declarations all match.
-    return /(^|[^\w$])#[\w$]/.test(Function.prototype.toString.call(ctor));
+    return (
+      /(^|[^\w$])#[\w$]/.test(source) || COMPILED_PRIVATE_MEMBER.test(source)
+    );
   } catch {
-    // A constructor whose source is unavailable (bound functions, some
+    // A function whose source is unavailable (bound functions, some
     // natives) cannot be a class body with private members.
     return false;
   }

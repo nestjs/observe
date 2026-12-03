@@ -1,5 +1,6 @@
 import { RedactionOptions } from "../interfaces/observe-options.interface.js";
 import { stripAnsi } from "./log-line.parser.js";
+import { isUrlOnlySensitiveKey, toGlobalRegExp } from "./redact-url-query.js";
 import {
   createSensitiveKeyMatcher,
   SensitiveKeyMatcher,
@@ -186,10 +187,11 @@ function isBase64Char(code: number): boolean {
  * name, as util.inspect writes one - otherwise it is an arrow function. Must
  * not start inside a name,
  * so each name is tried once, from its first character; a bracket is not part
- * of the name's own run, so `[token=x]` is a name after a bracket.
+ * of the name's own run, so `[token=x]` is a name after a bracket. The `--`
+ * of a command's option is not part of it either: `--password=x`.
  */
 const KEY_CANDIDATE =
-  /(?<![\w$.-])((?:\\?["'])?)([A-Za-z_$][\w$.-]*(?:\[[\w$.-]*\])*)((?:\\?["'])?)[ \t]*(:=|=>|:|=(?!=))[ \t]*/g;
+  /(?:(?<![\w$.-])|(?<=(?<![\w$.-])--))((?:\\?["'])?)([A-Za-z_$][\w$.-]*(?:\[[\w$.-]*\])*)((?:\\?["'])?)[ \t]*(:=|=>|:|=(?!=))[ \t]*/g;
 
 /**
  * What every name the shared matcher calls sensitive contains, written
@@ -197,6 +199,14 @@ const KEY_CANDIDATE =
  * words - runs only for the few names that could be one.
  */
 const KEY_STEMS = /pass|pwd|secret|token|auth|cred|key|sig|jwt|cookie|session/i;
+
+/**
+ * A parameter of a query string or fragment quoted in the text, named as only
+ * a URL makes sensitive - `?key=`, `&sig=`, `?code=...&state=...` (see
+ * `isUrlOnlySensitiveKey`). Tested first for the same reason as `KEY_STEMS`,
+ * which `code` and `state` are not in.
+ */
+const URL_ONLY_KEY_HINT = /[?&#](?:code|state|sig|key)=/i;
 
 /**
  * Names whose value is a whole header: a scheme and a credential
@@ -227,13 +237,20 @@ const SCHEME_WORD = /^(?:bearer|basic|token)$/i;
  *
  * The name is held to the same matcher as an attribute's key - the
  * deployment's `redaction.keys` included - so free text and structured data
- * cannot drift apart.
+ * cannot drift apart. A name that is a parameter of a quoted URL - written
+ * straight after its `?`, `&` or `#`, and straight before its `=` - is held
+ * to what a recorded URL is, too: `?key=`, `&sig=`, `?code=` and `&state=`
+ * are masked there and nowhere else, so `code=42 state=open` in prose stays.
  *
  * `literalValuesOnly` is the variant for source code, where the text either
  * side of a `:` or `=` is mostly identifiers: `const token = await sign(user)`
  * assigns no secret, and masking `await` would shred every frame that mentions
  * a credential by name. In source a secret is a literal, so only a quoted
- * value is masked there.
+ * value is masked there - in code. Inside a string, a template literal or a
+ * comment the text is text again, and a pair there is read as a message's
+ * is: `"...?base=USD&token=9f8e..."`, a connection string's `Password=x;`,
+ * `--password=x` in a shell command, a commented-out `DB_PASSWORD=x`. See
+ * `sourceTextReader` for how a frame is read for them.
  */
 function keyValueRule(
   isSensitiveKey: SensitiveKeyMatcher,
@@ -247,16 +264,27 @@ function keyValueRule(
   return {
     scan: (text, mask) => {
       // Most lines name no credential at all; they are passed over whole.
-      if (!checkEveryKey && !KEY_STEMS.test(text)) {
+      if (
+        !checkEveryKey &&
+        !KEY_STEMS.test(text) &&
+        !URL_ONLY_KEY_HINT.test(text)
+      ) {
         return text;
       }
       const candidate = new RegExp(KEY_CANDIDATE.source, "g");
+      const textAt = literalValuesOnly ? sourceTextReader(text) : undefined;
       let output = "";
       let copiedTo = 0;
       let match: RegExpExecArray | null;
       while ((match = candidate.exec(text))) {
         const key = match[2];
-        if ((match[4] === "=>" && !match[3]) || !isSensitive(key)) {
+        if (
+          (match[4] === "=>" && !match[3]) ||
+          !(
+            isSensitive(key) ||
+            (isUrlOnlySensitiveKey(key) && isQueryParameter(text, match))
+          )
+        ) {
           continue;
         }
         const valueStart = match.index + match[0].length;
@@ -272,6 +300,31 @@ function keyValueRule(
           continue;
         }
         const header = HEADER_KEY.test(key.toLowerCase().replace(/[-_]/g, ""));
+        // In source, where the name sits: in code, or in text.
+        const within = textAt?.(match.index + match[1].length);
+        // A quoted value - `\"x\"` included - is read as in code: a quote
+        // there may also be where the string ends (`"a&token=" + t`), but
+        // a frame that starts inside a template literal reads its closing
+        // backtick as an opening one, and a secret quoted after it would be
+        // missed.
+        const first = text[valueStart];
+        if (
+          within !== undefined &&
+          within !== "code" &&
+          first !== '"' &&
+          first !== "'" &&
+          first !== "`" &&
+          !(first === "\\" && /["']/.test(text[valueStart + 1] ?? ""))
+        ) {
+          const end = readBareInText(text, valueStart, header);
+          if (end !== -1) {
+            output += text.slice(copiedTo, valueStart);
+            output += mask(text.slice(valueStart, end));
+            copiedTo = end;
+            candidate.lastIndex = end;
+          }
+          continue;
+        }
         const valueEnd = readValue(text, valueStart, literalValuesOnly, header);
         if (valueEnd === -1) {
           continue;
@@ -284,6 +337,119 @@ function keyValueRule(
       return copiedTo === 0 ? text : output + text.slice(copiedTo);
     },
   };
+}
+
+/**
+ * What a character of source sits in: code, a string or template literal
+ * (named by its quote), or a comment.
+ */
+type SourceSpan = "code" | '"' | "'" | "`" | "comment";
+
+/**
+ * Reads a frame of source once, front to back, and tells what each position
+ * asked about sits in. Positions must be asked about in order - as the scan
+ * finds its names - so however many are asked, every character is read once.
+ *
+ * A comment is recognised before a quote, so `// don't` opens no string. A
+ * `'` or `"` string ends at its line, as JavaScript's do, so a quote it
+ * misreads - one in a regular expression, an apostrophe in JSX - is text for
+ * the rest of that line only. A template literal's `${...}` is code again,
+ * through the brace that closes it. A frame cut out of the middle of a file
+ * may start inside a template literal or a comment. That start is read as
+ * code, as every frame was before; a template literal's closing backtick
+ * then opens one, and the code up to the next backtick is read as text,
+ * where a bare value after a credential's name is masked although it is
+ * code.
+ */
+function sourceTextReader(text: string): (at: number) => SourceSpan {
+  let span: SourceSpan = "code";
+  let blockComment = false;
+  // One count of open braces per `${` the code is inside.
+  const expressions: number[] = [];
+  let read = 0;
+  return (at) => {
+    while (read < at) {
+      const char = text[read];
+      const next = text[read + 1];
+      if (span === "code") {
+        if (char === "/" && (next === "/" || next === "*")) {
+          span = "comment";
+          blockComment = next === "*";
+          read += 2;
+          continue;
+        }
+        if (char === '"' || char === "'" || char === "`") {
+          span = char;
+        } else if (char === "{" && expressions.length > 0) {
+          expressions[expressions.length - 1]++;
+        } else if (char === "}" && expressions.length > 0) {
+          if (expressions[expressions.length - 1] === 0) {
+            expressions.pop();
+            span = "`";
+          } else {
+            expressions[expressions.length - 1]--;
+          }
+        }
+      } else if (span === "comment") {
+        if (blockComment ? char === "*" && next === "/" : char === "\n") {
+          span = "code";
+          read += blockComment ? 2 : 1;
+          continue;
+        }
+      } else if (char === "\\") {
+        read += 2;
+        continue;
+      } else if (char === span || (char === "\n" && span !== "`")) {
+        span = "code";
+      } else if (span === "`" && char === "$" && next === "{") {
+        span = "code";
+        expressions.push(0);
+        read += 2;
+        continue;
+      }
+      read += 1;
+    }
+    return span;
+  };
+}
+
+/**
+ * Where a value without quotes ends inside a string or comment of source, or
+ * -1 when there is none: where a message's would, and also at a backtick, a
+ * `${`, or the `*\/` closing a comment - the text's own end.
+ */
+function readBareInText(text: string, at: number, header: boolean): number {
+  const stop = header ? HEADER_VALUE_END : BARE_VALUE_END;
+  let end = at;
+  while (end < text.length) {
+    const char = text[end];
+    if (
+      stop.test(char) ||
+      char === "\n" ||
+      char === "`" ||
+      (char === "$" && text[end + 1] === "{") ||
+      (char === "*" && text[end + 1] === "/")
+    ) {
+      break;
+    }
+    end++;
+  }
+  // Nothing, or the next pair's key.
+  return end === at || text[end - 1] === ":" ? -1 : end;
+}
+
+/**
+ * Whether a `KEY_CANDIDATE` match is a parameter of a quoted URL: right
+ * after its `?`, `&` or `#`, right before a bare `=`. `a&&state=1` is code.
+ */
+function isQueryParameter(text: string, match: RegExpExecArray): boolean {
+  const before = text[match.index - 1];
+  return (
+    (before === "?" ||
+      before === "#" ||
+      (before === "&" && text[match.index - 2] !== "&")) &&
+    match[0] === `${match[2]}=`
+  );
 }
 
 /** Where the value starting at `at` ends, or -1 when there is none to mask. */
@@ -468,6 +634,30 @@ function buildDefaultRules(
     // Card numbers before any key: a key's bare value stops at a space, so
     // `token: 4000 0566 5566 5556` would lose only its first group.
     { scan: scanCardNumbers },
+    // The password in a URL: `postgres://app:hunter2@db/orders`, a git remote
+    // `https://deploy:ghp_...@host/repo.git` that a failed `execFile` quotes.
+    // No key stands in front of it, so the key=value rule never sees it. The
+    // scheme, the user and everything from the `@` on are kept.
+    //
+    // The password runs to the last `@` before a `/`, as a URL parser reads
+    // it, so one with an `@`, `#` or `?` it never escaped - the URL that does
+    // not parse, and is quoted in the error for it - is masked whole. It
+    // stops at a `/`, a quote or a space, which keeps `host:4873/@scope/pkg`
+    // and `"http://host:3000","email":"a@b.c"` as they were, and a port
+    // followed by a query (`host:3000?email=a@b.c`) is a port. Anchored on
+    // `://`, and a password stops at the `/` of the next one, so a line is
+    // read a bounded number of times however many it holds.
+    //
+    // In source a `${...}` in that place is an expression, not a secret.
+    {
+      pattern: new RegExp(
+        String.raw`(:\/\/[^\s:@/?#"'\x60]*:)(?!\d{1,5}[?#,])` +
+          (literalValuesOnly ? String.raw`(?!\$\{)` : "") +
+          String.raw`[^\s/"'\x60]+(?=@)`,
+        "g",
+      ),
+      replace: (replacement, prefix) => `${prefix}${replacement}`,
+    },
     // Authorization schemes: `Bearer eyJ...`, `Basic dXNlcjpwYXNz`.
     //
     // Must precede the key=value rule. That rule's value stops at whitespace, so
@@ -656,10 +846,12 @@ export class LogRedactor {
         : buildDefaultRules(this.matchesSensitiveKey, checkEveryKey);
     const extra: CompiledRule[] = (options.patterns ?? []).map((pattern) => ({
       // Rebuilt with the global flag: a caller-supplied pattern without /g would
-      // silently redact only the first occurrence in a line.
-      pattern: pattern.global
-        ? pattern
-        : new RegExp(pattern.source, pattern.flags + "g"),
+      // silently redact only the first occurrence in a line. And rebuilt when
+      // it has one too: every `replace` sets a global pattern's `lastIndex`
+      // back to 0, and the object is the application's - an `exec()` loop
+      // over it that logs a line per match started again from the first one
+      // on every line, and never ended.
+      pattern: toGlobalRegExp(pattern),
       replace: (replacement: string) => replacement,
     }));
 

@@ -60,6 +60,13 @@ const snapshot = (
     ...overrides,
   }) as RequestSnapshot;
 
+/** A hundred tags of 16 KiB each - the longest a tag is exported - one string. */
+const LARGE_TAG = "x".repeat(16 * 1024);
+const largeTags = () =>
+  Object.fromEntries(
+    Array.from({ length: 100 }, (_, index) => [`large.${index}`, LARGE_TAG]),
+  );
+
 function exporterFor(endpoint: string, overrides = {}) {
   const exporter = new OtlpTraceExporter(
     options({ otlp: { endpoint, protocol: "http/json" }, ...overrides }),
@@ -335,6 +342,27 @@ describe("OtlpTraceExporter", () => {
     expect(receiver.spans()).toHaveLength(1_202);
   });
 
+  // A receiver takes exports up to a size: a thousand large spans in one
+  // would be refused whole.
+  it("fills a batch by the text in it too, and sends the rest on at once", async () => {
+    const exporter = exporterFor(receiver.url);
+    for (let index = 0; index < 3; index++) {
+      exporter.exportRequestSnapshot(snapshot(0, { tags: largeTags() }));
+    }
+
+    // About 1.6 M characters an operation: two do not fit in one batch of
+    // 2 Mi, and the second goes out after the first without a flush.
+    await waitFor(() => receiver.exports.length === 2, 3_000, "two exports");
+    await exporter.onApplicationShutdown();
+
+    expect(receiver.exports.map((received) => received.spans.length)).toEqual([
+      2, 2, 2,
+    ]);
+    expect((exporter as unknown as { queuedChars: number }).queuedChars).toBe(
+      0,
+    );
+  });
+
   it("drops an answer that will not change - a 400 - says so once, and says when it works again", async () => {
     const exporter = exporterFor(receiver.url);
     receiver.answerNextWith(400);
@@ -370,6 +398,28 @@ describe("OtlpTraceExporter", () => {
     await exporter.onApplicationShutdown();
   });
 
+  // `Retry-After` is whole seconds: a fraction of one is no reason to send
+  // the same export again at once, on every flush.
+  it("waits at least a second when the receiver asks to retry sooner", async () => {
+    const exporter = exporterFor(receiver.url);
+    receiver.answerNextWith(503, { "retry-after": "0.0000001" });
+    exporter.exportRequestSnapshot(snapshot());
+    exporter.flush();
+    await waitFor(() => receiver.requests.length === 1, 3_000, "the export");
+    const state = exporter as unknown as { sending: unknown };
+    await waitFor(() => state.sending === null, 3_000, "the refusal");
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      exporter.flush();
+    }
+    expect(receiver.requests).toHaveLength(1);
+
+    await exporter.onApplicationShutdown();
+    // The final export does not wait out the delay.
+    expect(receiver.spans()).toHaveLength(2);
+  });
+
   describe("against a receiver that answers out of the ordinary", () => {
     let odd: HttpServer;
     let oddUrl: string;
@@ -383,6 +433,221 @@ describe("OtlpTraceExporter", () => {
     afterEach(async () => {
       odd.closeAllConnections();
       await new Promise((resolve) => odd.close(resolve));
+    });
+
+    /**
+     * A receiver that answers 503 to every export `refuses`, and takes the
+     * rest, noting the `url.path` of each request it took.
+     */
+    const startRefusing = async (refuses: (body: string) => boolean) => {
+      const taken: string[] = [];
+      const refused: string[] = [];
+      await start((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const body = Buffer.concat(chunks).toString("utf8");
+          const paths = pathsIn(body);
+          if (refuses(body)) {
+            refused.push(...paths);
+            res.writeHead(503, { "content-type": "text/plain" });
+            res.end("busy");
+            return;
+          }
+          taken.push(...paths);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end("{}");
+        });
+      });
+      const exporter = exporterFor(oddUrl, {
+        otlp: { endpoint: oddUrl, protocol: "http/json", compression: "none" },
+      });
+      return { exporter, taken, refused };
+    };
+
+    const pathsIn = (body: string): string[] => {
+      const parsed = JSON.parse(body) as {
+        resourceSpans: Array<{
+          scopeSpans: Array<{
+            spans: Array<{
+              attributes: Array<{
+                key: string;
+                value: { stringValue?: string };
+              }>;
+            }>;
+          }>;
+        }>;
+      };
+      return parsed.resourceSpans.flatMap(({ scopeSpans }) =>
+        scopeSpans.flatMap(({ spans }) =>
+          spans.flatMap(({ attributes }) =>
+            attributes
+              .filter(({ key }) => key === "url.path")
+              .map(({ value }) => value.stringValue ?? ""),
+          ),
+        ),
+      );
+    };
+
+    const request = (path: string) =>
+      snapshot(0, {
+        attributes: { method: "GET", statusCode: 200, originalUrl: path },
+      });
+
+    /** One export, waited out to its answer - and past the backoff it set. */
+    const exportOnce = async (exporter: OtlpTraceExporter) => {
+      const state = exporter as unknown as { sending: Promise<void> | null };
+      exporter.flush();
+      while (state.sending) {
+        await state.sending;
+      }
+      vi.setSystemTime(Date.now() + 5 * 60_000);
+    };
+
+    const internals = (exporter: OtlpTraceExporter) =>
+      exporter as unknown as {
+        queue: unknown[];
+        queuedChars: number;
+        refusedSpans: number;
+      };
+
+    // A receiver may refuse a batch for what is in it - more than what it
+    // passes spans on to takes - with the statuses it uses when it is away.
+    // Retried first, and with whatever was queued since, such a batch kept
+    // every later trace from being exported for as long as the process ran.
+    it("lets later batches go ahead of one the receiver keeps turning away, and drops it once one of them got through", async () => {
+      // Only the clock the backoff reads: the sockets keep theirs.
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const { exporter, taken, refused } = await startRefusing((body) =>
+          body.includes("/poison"),
+        );
+        exporter.exportRequestSnapshot(request("/poison"));
+        await exportOnce(exporter);
+        expect(refused).toEqual(["/poison"]);
+
+        exporter.exportRequestSnapshot(request("/later/1"));
+        exporter.exportRequestSnapshot(request("/later/2"));
+        await exportOnce(exporter);
+        // The later batch went alone and got through; the refused one went
+        // once more right after it, and was refused again.
+        expect(taken).toEqual(["/later/1", "/later/2"]);
+        expect(refused).toEqual(["/poison", "/poison"]);
+
+        // Twice more, a backoff step apart, and it is gone: what waited
+        // behind it goes next.
+        exporter.exportRequestSnapshot(request("/later/3"));
+        for (let attempt = 0; attempt < 3; attempt++) {
+          await exportOnce(exporter);
+        }
+        expect(refused).toHaveLength(4);
+        expect(taken).toEqual(["/later/1", "/later/2", "/later/3"]);
+
+        exporter.exportRequestSnapshot(request("/later/4"));
+        await exportOnce(exporter);
+        await exporter.onApplicationShutdown();
+
+        expect(taken).toEqual(["/later/1", "/later/2", "/later/3", "/later/4"]);
+        expect(refused).toHaveLength(4);
+        expect(
+          log.mock.calls.some((call: unknown[]) =>
+            String(call[0]).includes("2 spans were dropped"),
+          ),
+        ).toBe(true);
+        expect(internals(exporter)).toMatchObject({
+          queue: [],
+          queuedChars: 0,
+          refusedSpans: 0,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    // What the change above must not cost: a receiver that is away refuses
+    // everything, and each batch goes again once it is back.
+    it("loses nothing to a receiver that is away for a while", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        let away = true;
+        const { exporter, taken, refused } = await startRefusing(() => away);
+        for (const index of [1, 2, 3]) {
+          exporter.exportRequestSnapshot(request(`/during/${index}`));
+          await exportOnce(exporter);
+        }
+        expect(refused).toEqual(["/during/1", "/during/2", "/during/3"]);
+        // Set aside one by one, never dropped while nothing got through.
+        expect(internals(exporter).refusedSpans).toBe(6);
+
+        away = false;
+        exporter.exportRequestSnapshot(request("/after"));
+        await exportOnce(exporter);
+        await exporter.onApplicationShutdown();
+
+        expect(taken).toEqual([
+          "/after",
+          "/during/1",
+          "/during/2",
+          "/during/3",
+        ]);
+        expect(
+          log.mock.calls.some((call: unknown[]) =>
+            String(call[0]).includes("dropped"),
+          ),
+        ).toBe(false);
+        expect(internals(exporter)).toMatchObject({
+          queue: [],
+          queuedChars: 0,
+          refusedSpans: 0,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    // Nor a receiver that limits how often it is sent to, and turns away
+    // the export that comes right after the one it let through.
+    it("loses nothing to a receiver that refuses an export right after one it took", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        let tookLast = true;
+        const { exporter, taken, refused } = await startRefusing(() => {
+          const refuses = tookLast;
+          tookLast = !refuses;
+          return refuses;
+        });
+        exporter.exportRequestSnapshot(request("/first"));
+        await exportOnce(exporter);
+        exporter.exportRequestSnapshot(request("/second"));
+        await exportOnce(exporter);
+        await exportOnce(exporter);
+        await exporter.onApplicationShutdown();
+
+        expect(refused).toEqual(["/first", "/first"]);
+        expect(taken).toEqual(["/second", "/first"]);
+        expect(
+          log.mock.calls.some((call: unknown[]) =>
+            String(call[0]).includes("dropped"),
+          ),
+        ).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("exports at shutdown what waits behind a batch the receiver refuses", async () => {
+      const { exporter, taken, refused } = await startRefusing((body) =>
+        body.includes("/poison"),
+      );
+      exporter.exportRequestSnapshot(request("/poison"));
+      exporter.flush();
+      await waitFor(() => refused.length === 1, 3_000, "the refusal");
+      exporter.exportRequestSnapshot(request("/later"));
+
+      // No backoff is waited out at shutdown, and a refusal ends nothing.
+      await exporter.onApplicationShutdown();
+
+      expect(taken).toEqual(["/later"]);
     });
 
     // Read on the application's thread: past 64 KiB a reply is no longer
@@ -452,7 +717,8 @@ describe("OtlpTraceExporter", () => {
       },
     });
     try {
-      // One full batch, too much for the kernel to take unread.
+      // One full batch, too much for the kernel to take unread. Three bytes
+      // a character, so that it stays one batch, within its characters.
       const [handler] = snapshot().traces as unknown as Array<
         Record<string, unknown>
       >;
@@ -464,7 +730,7 @@ describe("OtlpTraceExporter", () => {
               children: Array.from({ length: 999 }, () => ({
                 origin: "auto",
                 className: "OrdersService",
-                methodKey: "m".repeat(4_000),
+                methodKey: "€".repeat(950),
                 duration: 1,
                 startOffset: 1,
               })),
@@ -654,6 +920,31 @@ describe("OtlpTraceExporter", () => {
       // The first export took 1,000 and left one span behind; nine more
       // operations fit whole behind it, and the last two not at all.
       expect(queued.length).toBe(1 + 9 * 1_001);
+      const drops = warn.mock.calls.filter((call: unknown[]) =>
+        String(call[0]).includes("falling behind"),
+      );
+      expect(drops).toHaveLength(1);
+
+      await exporter.onApplicationShutdown();
+    });
+
+    it("bounds what waits by the text in it too, however few the spans", async () => {
+      const exporter = exporterFor(silentUrl);
+
+      // About 1.6 M characters an operation, in 16 KiB tags: 40 of them
+      // are 80 spans, far from the limit on spans.
+      for (let index = 0; index < 40; index++) {
+        exporter.exportRequestSnapshot(snapshot(0, { tags: largeTags() }));
+      }
+
+      const state = exporter as unknown as {
+        queue: unknown[];
+        queuedChars: number;
+      };
+      // The first export took one operation and never returns; twenty more
+      // fit in 32 Mi characters behind it, and the rest not at all.
+      expect(state.queue).toHaveLength(2 * 20);
+      expect(state.queuedChars).toBeLessThanOrEqual(32 * 1024 * 1024);
       const drops = warn.mock.calls.filter((call: unknown[]) =>
         String(call[0]).includes("falling behind"),
       );

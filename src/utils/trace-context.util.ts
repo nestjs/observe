@@ -194,6 +194,77 @@ export function inboundTraceId(
 }
 
 /**
+ * The `tracestate` key `@nestjs/observe-browser` puts on every request it
+ * propagates a trace to, with a value of `b` and a format number (`b1`).
+ */
+export const BROWSER_TRACE_STATE_KEY = "observe";
+
+const BROWSER_TRACE_STATE_VALUE_PATTERN = /^b[0-9]{1,3}$/;
+
+/**
+ * A UUIDv7 written as 32 hex digits: version 7 in the thirteenth digit, the
+ * RFC 9562 variant (8, 9, a or b) in the seventeenth.
+ */
+const UUID_V7_HEX_PATTERN = /^[0-9a-f]{12}7[0-9a-f]{3}[89ab][0-9a-f]{15}$/;
+
+/**
+ * The trace a page running `@nestjs/observe-browser` started, written as a
+ * UUID, or `undefined` for every other request.
+ *
+ * Read without `openTelemetry`, so a browser and the API it calls share one
+ * trace with no setup beyond letting the two headers through CORS. Narrow on
+ * purpose, because the default otherwise ignores `traceparent` and nothing
+ * about an app that never runs the browser SDK may change:
+ *
+ * - The `tracestate` must carry the SDK's own member, which nothing else
+ *   writes. A load balancer that starts traces (Google Cloud's does), a mesh,
+ *   or a service instrumented with OpenTelemetry sends a `traceparent` without
+ *   it and is ignored as before.
+ * - The trace id must be a UUIDv7, which is what the SDK mints. It carries the
+ *   instant the trace began, and that instant is what keeps the trace's lookup
+ *   in the collector to a few chunks rather than a walk of retention. An id
+ *   without it is ignored even with the member present: an OpenTelemetry web
+ *   SDK's random id is joined through `openTelemetry: true`, as any W3C trace
+ *   is.
+ *
+ * Only the `traceparent` itself is read, never an OpenTelemetry span in this
+ * process: without `openTelemetry` the agent does not follow one.
+ */
+export function browserTraceId(
+  headers: Record<string, unknown> | undefined,
+): string | undefined {
+  const context = readTraceContext(headers);
+  if (
+    !context?.traceState ||
+    !UUID_V7_HEX_PATTERN.test(context.traceId) ||
+    !hasBrowserTraceStateMember(context.traceState)
+  ) {
+    return undefined;
+  }
+  return toUuid(context.traceId);
+}
+
+/**
+ * Whether a `tracestate` list holds the browser SDK's member. List members
+ * are `key=value`, comma-separated, with optional spaces around each.
+ */
+function hasBrowserTraceStateMember(traceState: string): boolean {
+  for (const member of traceState.split(",")) {
+    const separator = member.indexOf("=");
+    if (separator <= 0) {
+      continue;
+    }
+    if (
+      member.slice(0, separator).trim() === BROWSER_TRACE_STATE_KEY &&
+      BROWSER_TRACE_STATE_VALUE_PATTERN.test(member.slice(separator + 1).trim())
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * The W3C trace context a queue job or a microservice message runs in -
  * `inboundTraceContext`'s counterpart for work handed on with a `traceparent`
  * (see `traceparentToHandOn`), whose span the exporter puts under it. That is

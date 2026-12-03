@@ -14,6 +14,7 @@ import {
   TRACE_CONTEXT_KEY,
   TRACE_REGISTRY_KEY,
 } from "../observe.constants.js";
+import { readContextAccessor } from "../utils/context-accessor.util.js";
 import { handedOnTraceContext } from "../utils/trace-context.util.js";
 import { continueHandedOnTrace } from "../utils/trace-handoff.util.js";
 import { uuidv7 } from "../utils/uuid-v7.util.js";
@@ -50,6 +51,7 @@ type Microservices = Pick<
   | "RedisContext"
   | "RmqContext"
   | "TcpContext"
+  | "GrpcMethodStreamingType"
 >;
 
 interface GrpcCall<TRequest = any, TMetadata = any> {
@@ -58,15 +60,62 @@ interface GrpcCall<TRequest = any, TMetadata = any> {
   operationId: string;
 }
 
+/**
+ * A gRPC call as grpc-js hands it to the server's method: the request stream
+ * itself, whose events the agent runs in the call's store.
+ */
+interface GrpcServerCall {
+  metadata?: unknown;
+  cancelled?: boolean;
+  emit: (event: string | symbol, ...args: unknown[]) => boolean;
+  once?: (event: string, listener: () => void) => unknown;
+}
+
+/** A call `rememberGrpcCalls` noted, and how its handler takes it. */
+interface RememberedGrpcCall {
+  call: GrpcServerCall;
+  /**
+   * Handed to a `@GrpcStreamCall` handler, which Nest waits on for good when
+   * the call is cancelled - see `dropTraceOnCancel`.
+   */
+  streamCall: boolean;
+}
+
+/**
+ * `ServerGrpc.createServiceMethod`, which builds the method grpc-js calls for
+ * each call of a service - the same three parameters in every Nest release
+ * the agent supports.
+ */
+type CreateServiceMethod = (
+  methodHandler: unknown,
+  protoNativeHandler: { requestStream?: boolean } | undefined,
+  streamType: unknown,
+) => unknown;
+
+/**
+ * What Nest hands the processing hooks as the transport: a `Transport`
+ * member, the symbol a custom transporter registers under, or nothing at all
+ * for a custom transporter that sets no `transportId`, which is optional on
+ * `Server` and on `CustomTransportStrategy`.
+ */
+type ProcessingTransportId = Transport | symbol | undefined;
+
 type ProcessingStartHook = (
-  transportId: Transport | symbol,
+  transportId: ProcessingTransportId,
   ctx: unknown,
   done: () => Promise<any>,
 ) => unknown;
 type ProcessingEndHook = (
-  transportId: Transport | symbol,
+  transportId: ProcessingTransportId,
   ctx: unknown,
 ) => void;
+
+/**
+ * Stands in for the transport of a custom transporter that names none, so it
+ * is traced as one named by a symbol without a description is: as `custom`.
+ * Its message used to fail before its handler ran, on `transportId.toString()`.
+ */
+const UNNAMED_TRANSPORT = Symbol("custom");
 
 @Injectable()
 export class RpcObserveAgentService<Store extends Record<string, unknown>>
@@ -93,6 +142,15 @@ export class RpcObserveAgentService<Store extends Record<string, unknown>>
 
   /** The operation each context was started for - see `rememberOperation`. */
   private readonly operations = new WeakMap<object, OperationState>();
+
+  /**
+   * The gRPC calls of a request stream, by their metadata - see
+   * `rememberGrpcCalls`.
+   */
+  private readonly grpcCalls = new WeakMap<object, RememberedGrpcCall>();
+
+  /** The gRPC servers whose calls `rememberGrpcCalls` already notes. */
+  private readonly grpcServers = new WeakSet<object>();
 
   constructor(
     private readonly asyncLocalStorage: AsyncLocalStorage<
@@ -177,7 +235,7 @@ export class RpcObserveAgentService<Store extends Record<string, unknown>>
           );
         }
         return this.startRpcRequestTracing(
-          transportId,
+          transportId ?? UNNAMED_TRANSPORT,
           ctx as BaseRpcContext,
           done,
           target,
@@ -191,12 +249,166 @@ export class RpcObserveAgentService<Store extends Record<string, unknown>>
       "setOnProcessingEndHook",
       (transportId, ctx) => {
         this.endRpcRequestTracing(
-          transportId,
+          transportId ?? UNNAMED_TRANSPORT,
           ctx as BaseRpcContext | GrpcCall,
         );
       },
       composeEndHook,
     );
+
+    if (
+      (target as { transportId?: unknown }).transportId ===
+      this.microservices!.Transport.GRPC
+    ) {
+      this.rememberGrpcCalls(target);
+    }
+  }
+
+  /**
+   * Notes each call of a gRPC request stream by its metadata, for
+   * `startGrpcRequestTracing` to find the call itself by.
+   *
+   * The start hook is handed a copy of the call, its fields spread onto a new
+   * object (`{ ...call }`), and a copy emits nothing: the messages of the
+   * request stream are emitted on the call. The copy shares the call's
+   * `metadata`, so the call is kept by that, from the method grpc-js runs for
+   * it - the only place the call itself passes before the hook. That method
+   * is built by `createServiceMethod`, wrapped here on this server alone as
+   * Nest calls it once per method when the server starts to listen, after
+   * this hook was set. Unary and server-streaming calls are left alone: they
+   * have no later messages to run anywhere. A server without the method keeps
+   * its calls' events where grpc-js emits them.
+   */
+  private rememberGrpcCalls(target: Server): void {
+    const server = target as unknown as {
+      createServiceMethod?: CreateServiceMethod;
+    };
+    const original = server.createServiceMethod;
+    if (typeof original !== "function" || this.grpcServers.has(target)) {
+      return;
+    }
+    this.grpcServers.add(target);
+    const calls = this.grpcCalls;
+    const passThrough =
+      this.microservices!.GrpcMethodStreamingType.PT_STREAMING;
+    server.createServiceMethod = function (
+      this: unknown,
+      methodHandler,
+      protoNativeHandler,
+      streamType,
+    ) {
+      const method = original.call(
+        this,
+        methodHandler,
+        protoNativeHandler,
+        streamType,
+      );
+      if (!protoNativeHandler?.requestStream || typeof method !== "function") {
+        return method;
+      }
+      const streamCall = streamType === passThrough;
+      return function (this: unknown, call: unknown, ...rest: unknown[]) {
+        const metadata = (call as { metadata?: unknown } | null)?.metadata;
+        if (typeof metadata === "object" && metadata !== null) {
+          calls.set(metadata, { call: call as GrpcServerCall, streamCall });
+        }
+        return (method as (...args: unknown[]) => unknown).call(
+          this,
+          call,
+          ...rest,
+        );
+      };
+    };
+  }
+
+  /** The call `ctx` is a copy of, if `rememberGrpcCalls` noted it. */
+  private takeGrpcCall(ctx: GrpcCall): RememberedGrpcCall | undefined {
+    const metadata: unknown = ctx?.metadata;
+    if (typeof metadata !== "object" || metadata === null) {
+      return undefined;
+    }
+    const remembered = this.grpcCalls.get(metadata);
+    this.grpcCalls.delete(metadata);
+    return remembered;
+  }
+
+  /**
+   * Drops the trace of a `@GrpcStreamCall` call that is cancelled while its
+   * handler is still running, as the HTTP agent drops an aborted request's.
+   *
+   * Nest ends a call's operation when its handler settles, and for a
+   * `@GrpcStreamCall` handler it waits on that alone. On a deadline or a
+   * client's cancellation grpc-js emits `cancelled` and destroys the stream,
+   * with no `end` and no `error`, so a handler that waits for either never
+   * settles: its trace stayed in the registry for the life of the process,
+   * one per call, and was never reported. Unary and `@GrpcStreamMethod` calls
+   * are left to Nest, which ends them on `cancelled` itself.
+   *
+   * Dropped a turn after `cancelled`, not at once: a handler that settles on
+   * it is ended by Nest, from microtasks, before then, and reported as ever.
+   * One that settles later outlived its client, and the registry already
+   * lets it end its spans on a trace that is gone.
+   */
+  private dropTraceOnCancel(
+    call: GrpcServerCall,
+    operation: OperationState,
+    registryKey: string,
+  ): void {
+    const drop = () => {
+      setImmediate(() => {
+        if (operation.endedAt !== undefined) {
+          // Nest's end hook ran: ended and reported, or on its way.
+          return;
+        }
+        endOperation(operation);
+        this.operationTraceRegistry.abandonTrace(registryKey);
+      });
+    };
+    if (call.cancelled === true) {
+      // Cancelled before an application's start hook let the call through.
+      drop();
+      return;
+    }
+    call.once?.("cancelled", drop);
+  }
+
+  /**
+   * Runs the events of a gRPC request stream in the call's store.
+   *
+   * A listener runs in the async context of whatever emits its event. The
+   * messages already queued when the handler subscribes are emitted from
+   * within `done`, inside the store; every later one from grpc-js's callback
+   * on the HTTP/2 stream, which belongs to the connection and has no store.
+   * So the second message of an ordinary stream was handled outside its call:
+   * no spans, no trace id on its log lines, and `TracerService.createSpan()`
+   * threw - a status 2 for a `@GrpcStreamMethod` handler, and for a
+   * `@GrpcStreamCall` handler's `data` listener an uncaught rejection that
+   * ended the process.
+   *
+   * An event emitted from within the call - a span of it writing to the
+   * stream - keeps the context it is emitted in, the span's, which carries
+   * the call's key.
+   */
+  private emitCallEventsInStore(
+    call: GrpcServerCall,
+    store: Map<KeyOf<Store>, any>,
+    registryKey: string,
+  ): void {
+    if (typeof call.emit !== "function") {
+      return;
+    }
+    const asyncLocalStorage = this.asyncLocalStorage;
+    const emit = call.emit;
+    call.emit = function (this: unknown, ...args) {
+      if (
+        asyncLocalStorage.getStore()?.get(TRACE_REGISTRY_KEY) === registryKey
+      ) {
+        return Reflect.apply(emit, this, args);
+      }
+      return asyncLocalStorage.run(store, () =>
+        Reflect.apply(emit, this, args),
+      );
+    };
   }
 
   /**
@@ -265,6 +477,7 @@ export class RpcObserveAgentService<Store extends Record<string, unknown>>
         store,
         this.logger,
         "rpc",
+        this.options.traceIdKey,
       );
 
       if (
@@ -337,6 +550,14 @@ export class RpcObserveAgentService<Store extends Record<string, unknown>>
       const operation = openOperation(store);
       this.rememberOperation(call, operation);
       this.rememberOperation(call?.request, operation);
+      const grpcCall = this.takeGrpcCall(call);
+      if (grpcCall) {
+        // Recorded or not: `TracerService` needs the store either way.
+        this.emitCallEventsInStore(grpcCall.call, store, registryKey);
+        if (grpcCall.streamCall) {
+          this.dropTraceOnCancel(grpcCall.call, operation, registryKey);
+        }
+      }
 
       // As for a message: the call's span goes under the caller's for `otlp`,
       // and the calls the handler makes carry its decision on. Read now, while
@@ -357,6 +578,7 @@ export class RpcObserveAgentService<Store extends Record<string, unknown>>
         store,
         this.logger,
         "grpc",
+        this.options.traceIdKey,
       );
 
       // `done` runs before the hook returns, as for any other transport. Nest
@@ -558,7 +780,7 @@ export class RpcObserveAgentService<Store extends Record<string, unknown>>
         // `toProtocolName` - and there is no universal accessor for its
         // routing key. Throwing here would fail the message before `done()`
         // ever ran, so fall back to a conventional accessor when one exists.
-        const pattern = (ctx as { getPattern?: () => unknown })?.getPattern?.();
+        const pattern = readContextAccessor(ctx, "getPattern");
         return typeof pattern === "string"
           ? this.toRoute(pattern, target)
           : "unknown";
@@ -622,11 +844,7 @@ function composeEndHook(
  */
 function handedOnTraceparent(ctx: BaseRpcContext): unknown {
   try {
-    const getMetadata = (ctx as { getMetadata?: unknown } | null)?.getMetadata;
-    if (typeof getMetadata !== "function") {
-      return undefined;
-    }
-    const metadata: unknown = getMetadata.call(ctx);
+    const metadata = readContextAccessor(ctx, "getMetadata");
     return (metadata as Record<string, unknown> | undefined)?.["traceparent"];
   } catch {
     // A context that cannot be read carries nothing to continue.

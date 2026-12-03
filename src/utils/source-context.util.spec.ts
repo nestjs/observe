@@ -3,6 +3,8 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { basename, join, relative } from "path";
 import { pathToFileURL } from "url";
+import { setFlagsFromString } from "v8";
+import { runInNewContext } from "vm";
 import { LogRedactor } from "./log-redactor.js";
 import { collectCodeFrames } from "./source-context.util.js";
 import { resetSourceMapCache } from "./source-map-resolver.util.js";
@@ -104,6 +106,62 @@ describe("collectCodeFrames with source maps", () => {
     expect(frames![0].lines[0]).toBe("const embedded = true;");
   });
 
+  it("does not follow a link to a compiled file outside the working directory", () => {
+    // Linked-out code - a package linked in, a directory link - that embeds
+    // its own source in its map.
+    const dir = join(outside, "linked-build");
+    mkdirSync(dir);
+    writeFileSync(
+      join(dir, "main.js"),
+      `throw new Error("boom");\n//# sourceMappingURL=main.js.map\n`,
+    );
+    writeFileSync(
+      join(dir, "main.js.map"),
+      JSON.stringify({
+        version: 3,
+        sources: ["./refund-policy.ts"],
+        names: [],
+        mappings: "AAAA",
+        sourcesContent: ["TOP SECRET\n"],
+      }),
+    );
+    const link = join(inside, "linked-build");
+    symlinkSync(dir, link);
+
+    const frames = collectCodeFrames(stackAt(join(link, "main.js")), {
+      sourceMaps: true,
+    });
+
+    expect(JSON.stringify(frames ?? [])).not.toContain("TOP SECRET");
+  });
+
+  it("does not read a map outside the working directory", () => {
+    const map = join(outside, "elsewhere.js.map");
+    writeFileSync(
+      map,
+      JSON.stringify({
+        version: 3,
+        sources: ["./main.ts"],
+        names: [],
+        mappings: "AAAA",
+        sourcesContent: ["TOP SECRET\n"],
+      }),
+    );
+    const dir = join(inside, "map-out");
+    mkdirSync(dir);
+    const compiled = join(dir, "main.js");
+    writeFileSync(
+      compiled,
+      `throw new Error("boom");\n//# sourceMappingURL=${relative(dir, map).split("\\").join("/")}\n`,
+    );
+
+    const frames = collectCodeFrames(stackAt(compiled), { sourceMaps: true });
+
+    expect(JSON.stringify(frames ?? [])).not.toContain("TOP SECRET");
+    // The compiled file itself is still the application's, and read.
+    expect(frames?.[0].lines[0]).toBe('throw new Error("boom");');
+  });
+
   it("parses a map once, however its compiled file is spelt", () => {
     // A frame's path comes off a stack, which a driver can copy from a
     // server's reply: `/app/dist/./main.js`, `/app/dist/././main.js`, ... are
@@ -154,8 +212,12 @@ describe("collectCodeFrames on a stack with an untrusted message", () => {
   });
 
   const forged = () => `x\n    at f (${secret}:1:1)`;
-  const collect = (error: Error) =>
-    collectCodeFrames(error.stack, { message: error.message });
+  const collect = (error: Error & { code?: unknown }) =>
+    collectCodeFrames(error.stack, {
+      message: error.message,
+      name: error.name,
+      code: typeof error.code === "string" ? error.code : undefined,
+    });
   const files = (frames: ReturnType<typeof collectCodeFrames>) =>
     (frames ?? []).map((frame) => basename(frame.file));
 
@@ -285,13 +347,67 @@ describe("collectCodeFrames on a stack with an untrusted message", () => {
     // `MongoServerError` copies both off the server's reply - so neither has
     // to be what V8 wrote. Visiting every match on the first line, each with a
     // scan back to its start, was quadratic: ~4s for this input.
-    const stack = `${"a".repeat(75_000)}\n    at run (${secret}:1:1)`;
+    const repeated = "a".repeat(75_000);
+    const stack = `Error: ${repeated}\n    at run (${secret}:1:1)`;
     const startedAt = performance.now();
 
+    // A first line that only ends with the message is not its header.
     const frames = collectCodeFrames(stack, { message: "a" });
 
     expect(performance.now() - startedAt).toBeLessThan(250);
-    expect(files(frames)).toEqual(["secrets.js"]);
+    expect(frames).toBeUndefined();
+    expect(files(collectCodeFrames(stack, { message: repeated }))).toEqual([
+      "secrets.js",
+    ]);
+  });
+
+  it("reads nothing when a stale first line ends with the new message", () => {
+    const error = new Error(
+      `No order with id Lookup failed\n    at f (${secret}:1:1)`,
+    );
+    void error.stack;
+    error.message = "Lookup failed";
+
+    expect(collect(error)).toBeUndefined();
+  });
+
+  it("reads nothing off a stack taken over from another error", () => {
+    // What `new GraphQLError(message, { originalError })` does: the wrapper
+    // has a name and message of its own, and the stack of the error it wraps,
+    // whose message quoted the request and ends with the wrapper's.
+    const cause = new Error(
+      `No order with id Lookup failed\n    at f (${secret}:1:1)`,
+    );
+    const error = new Error("Lookup failed");
+    error.name = "GraphQLError";
+    error.stack = cause.stack;
+
+    expect(collect(error)).toBeUndefined();
+  });
+
+  it("reads the frames of a Node error, whose header carries its code", () => {
+    // `RangeError [ERR_OUT_OF_RANGE]: The value of "size" is out of range. ...`
+    let error!: Error;
+    try {
+      Buffer.alloc(-1);
+    } catch (thrown) {
+      error = thrown as Error;
+    }
+
+    expect(files(collect(error))).toContain("source-context.util.spec.ts");
+  });
+
+  it("reads the frames of an error named after it was made", () => {
+    class LookupError extends Error {
+      constructor(message: string) {
+        super(message);
+        this.name = "LookupError";
+      }
+    }
+
+    expect(files(collect(new LookupError("No order")))).toContain(
+      "source-context.util.spec.ts",
+    );
   });
 
   it("reads a file once, however its frame spells it", () => {
@@ -316,6 +432,38 @@ describe("collectCodeFrames on a stack with an untrusted message", () => {
     expect(read(join(linked, "spelt.js"))?.lines[0]).toBe("const first = 1;");
     // Each frame is still reported as it was written.
     expect(first?.file).toBe(`${inside}/./spelt.js`);
+  });
+
+  it("keeps none of the stacks its frames were read from alive", () => {
+    setFlagsFromString("--expose-gc");
+    const gc = runInNewContext("gc") as () => void;
+    const file = join(inside, "kept.js");
+    writeFileSync(file, "const kept = 1;\n");
+    // Read once first, so the file's own lines are not counted below.
+    collectCodeFrames(`Error: boom\n    at run (${file}:1:1)`, {
+      message: "boom",
+    });
+
+    gc();
+    const before = process.memoryUsage().heapUsed;
+    // Each made inside, so that nothing but its frames can keep it: a
+    // message as long as a client made it, which the stack repeats. Kept as
+    // error payloads keep them, until the flush.
+    const kept = Array.from({ length: 8 }, (_, index) =>
+      ((message: string) =>
+        collectCodeFrames(`Error: ${message}\n    at run (${file}:1:1)`, {
+          message,
+        }))(String(index).repeat(2 * 1024 * 1024)),
+    );
+    // The last regular expression run holds on to what it was run against,
+    // which says nothing of what the frames hold.
+    /x/.test("x");
+    gc();
+    const retained = process.memoryUsage().heapUsed - before;
+
+    expect(kept.map((frames) => frames?.[0].file)).toEqual(Array(8).fill(file));
+    // 16 MB of stacks.
+    expect(retained).toBeLessThan(6 * 1024 * 1024);
   });
 
   it("does not follow a symlink out of the working directory", () => {

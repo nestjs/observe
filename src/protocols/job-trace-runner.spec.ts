@@ -375,6 +375,100 @@ describe("JobTraceRunner: the promise a handler returns", () => {
   });
 });
 
+/**
+ * Bull fails a job that outruns its `timeout` option and takes the next one,
+ * whether or not the handler ever finishes. The driver hands that timeout on,
+ * and the run ends with it.
+ */
+describe("JobTraceRunner: a run its driver times out", () => {
+  let registry: OperationTraceRegistry;
+  let endTrace: ReturnType<typeof vi.spyOn>;
+  let runner: JobTraceRunner<Record<string, unknown>>;
+
+  const job: JobRunDescriptor = {
+    queueName: "previews",
+    name: "download",
+    id: 1,
+    metadata: {},
+  };
+
+  /** How many traces the registry holds open. */
+  const openTraces = () =>
+    (registry as unknown as { traceSnapshots: Map<string, unknown> })
+      .traceSnapshots.size;
+  const pause = (ms: number) =>
+    new Promise((resolve) => setTimeout(resolve, ms));
+
+  beforeEach(() => {
+    const als = new AsyncLocalStorage<Map<string, unknown>>();
+    registry = new OperationTraceRegistry(als as never, false);
+    endTrace = vi.spyOn(registry, "endTrace");
+    runner = new JobTraceRunner(
+      { insertJobSnapshot: vi.fn() } as unknown as ObserveAgentSharedBuffer,
+      { traceIdKey: "traceId" } as ObserveModuleOptionsWithDefaults,
+      registry,
+      als as never,
+      { warn: vi.fn(), debug: vi.fn() } as unknown as Logger,
+    );
+  });
+
+  it.each([
+    ["a promise-style handler that never settles", false],
+    ["a callback-style handler that never calls done", true],
+  ])("ends the run of %s as failed at the timeout", async (_, callback) => {
+    void runner.run(
+      { ...job, timeout: 20 },
+      () => new Promise(() => {}),
+      callback,
+    );
+    expect(openTraces()).toBe(1);
+
+    await vi.waitFor(() => expect(endTrace).toHaveBeenCalledOnce());
+    expect(endTrace.mock.calls[0][1]).toEqual({ status: "failed" });
+    await vi.waitFor(() => expect(openTraces()).toBe(0));
+  });
+
+  it("keeps the outcome of a run that ends in time, with no timer left", async () => {
+    await runner.run({ ...job, timeout: 20 }, async () => "downloaded");
+    await pause(40);
+
+    expect(endTrace).toHaveBeenCalledOnce();
+    expect(endTrace.mock.calls[0][1]).toEqual({ status: "completed" });
+  });
+
+  it("leaves a run without a timeout open until its handler settles", async () => {
+    void runner.run(job, () => new Promise(() => {}));
+    await pause(40);
+
+    expect(endTrace).not.toHaveBeenCalled();
+    expect(openTraces()).toBe(1);
+  });
+
+  it("still marks a dropped promise handled once a late done reports its failure", async () => {
+    let report!: () => void;
+    const chained = new Promise((_, reject) => {
+      report = () => reject(new Error("socket hang up"));
+    });
+
+    void runner.run(
+      { ...job, timeout: 5 },
+      (settle) => {
+        setTimeout(() => {
+          settle("failed");
+          report();
+        }, 20);
+        return chained;
+      },
+      true,
+    );
+
+    await vi.waitFor(() => expect(endTrace).toHaveBeenCalledOnce());
+    // Vitest fails the file on a rejection nothing handled.
+    await pause(40);
+    expect(endTrace).toHaveBeenCalledOnce();
+  });
+});
+
 describe("JobTraceRunner: patchEnqueue", () => {
   const TRACE_ID_KEY = "traceId";
 
@@ -460,6 +554,85 @@ describe("JobTraceRunner: patchEnqueue", () => {
     inTrace(() => new Queue().add("welcome", {}));
 
     expect(add).toHaveBeenCalledOnce();
+  });
+
+  /** A queue whose `add` and `addBulk` hand on what they are given. */
+  const patchedQueue = () => {
+    const add = vi.fn();
+    const addBulk = vi.fn();
+    class Queue {
+      add(...args: unknown[]) {
+        return add(...args);
+      }
+      addBulk(jobs: unknown[]) {
+        return addBulk(jobs);
+      }
+    }
+    runner.patchEnqueue(Queue.prototype as never, () => 2);
+    return { queue: new Queue(), add, addBulk };
+  };
+
+  it("keeps a bulk entry's name and data readable by name when its class keeps them", () => {
+    class RefundLine {
+      constructor(private readonly line: { sku: string }) {}
+      get name() {
+        return "refund-line";
+      }
+      get data() {
+        return { orderId: "1042", ...this.line };
+      }
+    }
+    const { queue, addBulk } = patchedQueue();
+
+    inTrace(() => queue.addBulk([new RefundLine({ sku: "LAMP" })]));
+
+    const [entry] = addBulk.mock.calls[0][0] as Record<string, any>[];
+    // Read by name, as BullMQ reads them.
+    expect(entry.name).toBe("refund-line");
+    expect(entry.data).toEqual({ orderId: "1042", sku: "LAMP" });
+    expect(entry.opts).toEqual({ observeTraceId: "trace-1" });
+    // And left behind by a spread, as Bull's own spread leaves them.
+    expect(Object.keys(entry).sort()).toEqual(["line", "opts"]);
+  });
+
+  it.each(["add", "addBulk"] as const)(
+    "keeps the job id the options inherit readable by name, through %s",
+    (method) => {
+      class PaymentOptions {
+        readonly attempts = 3;
+        get jobId() {
+          return "pay-invoice-77";
+        }
+      }
+      const { queue, add, addBulk } = patchedQueue();
+
+      inTrace(() =>
+        method === "add"
+          ? queue.add("pay-invoice", {}, new PaymentOptions())
+          : queue.addBulk([
+              { name: "pay-invoice", data: {}, opts: new PaymentOptions() },
+            ]),
+      );
+
+      const opts = (
+        method === "add"
+          ? add.mock.calls[0][2]
+          : (addBulk.mock.calls[0][0] as { opts: unknown }[])[0].opts
+      ) as Record<string, unknown>;
+      expect(opts.jobId).toBe("pay-invoice-77");
+      expect(opts).toEqual({ attempts: 3, observeTraceId: "trace-1" });
+    },
+  );
+
+  it("hands the driver what is no job as it was given, for it to refuse", () => {
+    const { queue, addBulk } = patchedQueue();
+    const job = { name: "daily-sales", data: {} };
+
+    inTrace(() => queue.addBulk([job, null, undefined, "weekly"]));
+
+    const [stamped, ...rest] = addBulk.mock.calls[0][0] as unknown[];
+    expect(stamped).toEqual({ ...job, opts: { observeTraceId: "trace-1" } });
+    expect(rest).toEqual([null, undefined, "weekly"]);
   });
 });
 

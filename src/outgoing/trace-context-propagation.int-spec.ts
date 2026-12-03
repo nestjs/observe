@@ -481,6 +481,58 @@ describe("ObserveModule: W3C trace context", () => {
       expect((await snapshotFor("/off-both")).traceId).toBe("proxy-request-1");
     });
 
+    // What @nestjs/observe-browser sends with a call to the API: its UUIDv7
+    // trace id, and its tracestate member.
+    const BROWSER_TRACE_ID = "0192f3a1-7c4e-7b21-9a3d-5f0e2c8b1a44";
+    const BROWSER_TRACEPARENT = `00-${BROWSER_TRACE_ID.replace(/-/g, "")}-5f0e2c8b1a440001-01`;
+
+    it("joins the trace a page running the browser SDK started, without openTelemetry", async () => {
+      await request(url)
+        .get("/fetch")
+        .query({ path: "/off-browser" })
+        .set("traceparent", BROWSER_TRACEPARENT)
+        .set("tracestate", "vendor=abc,observe=b1")
+        .expect(200);
+
+      expect((await snapshotFor("/off-browser")).traceId).toBe(
+        BROWSER_TRACE_ID,
+      );
+      // And carries it on as x-request-id alone, as every trace is without
+      // openTelemetry, so another service running the agent continues it.
+      const call = received.find((each) =>
+        String(each.headers["x-request-id"] ?? "").startsWith("0192f3a1"),
+      );
+      expect(call?.headers["x-request-id"]).toBe(BROWSER_TRACE_ID);
+      expect(call?.headers).not.toHaveProperty("traceparent");
+    });
+
+    it("joins it over an x-request-id a mesh stamped", async () => {
+      await request(url)
+        .get("/fetch")
+        .query({ path: "/off-browser-mesh" })
+        .set("x-request-id", "envoy-7f3a")
+        .set("traceparent", BROWSER_TRACEPARENT)
+        .set("tracestate", "observe=b1")
+        .expect(200);
+
+      expect((await snapshotFor("/off-browser-mesh")).traceId).toBe(
+        BROWSER_TRACE_ID,
+      );
+    });
+
+    it("leaves a W3C trace without the browser SDK's member alone, as before", async () => {
+      await request(url)
+        .get("/fetch")
+        .query({ path: "/off-browser-unmarked" })
+        .set("traceparent", BROWSER_TRACEPARENT)
+        .set("tracestate", "vendor=abc")
+        .expect(200);
+
+      const snapshot = await snapshotFor("/off-browser-unmarked");
+      expect(snapshot.traceId).not.toBe(BROWSER_TRACE_ID);
+      expect(snapshot.traceId[14]).toBe("7");
+    });
+
     it("sends x-request-id alone on calls out", async () => {
       const routes = nodeHttpCanPropagate ? ["/fetch", "/node"] : ["/fetch"];
       for (const route of routes) {

@@ -6,6 +6,7 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 import { AsyncLocalStorage } from "async_hooks";
+import { fileURLToPath } from "url";
 import { RequestSnapshot } from "../interfaces/request-snapshot.interface.js";
 import { CALLER_METADATA_KEY } from "../observe.constants.js";
 import { LogRedactor } from "../utils/log-redactor.js";
@@ -121,9 +122,81 @@ describe("OperationTraceRegistry", () => {
       startRequest("t2");
       registry.endTrace("t2");
 
-      // No spans means nothing was instrumented, so there is nothing worth
-      // shipping.
+      // No spans, and the instance decorator never ran: nothing was
+      // instrumented, so there is nothing worth shipping.
       await expect(registry.pluckSnapshot("t2")).resolves.toBeUndefined();
+    });
+
+    describe("a routed operation that recorded no spans", () => {
+      const missingInstrument = /"instrument" option/;
+
+      it("reports the missing instrument while the decorator never ran", async () => {
+        const error = vi
+          .spyOn((registry as unknown as { logger: Logger }).logger, "error")
+          .mockImplementation(() => undefined);
+
+        startRequest("t2n");
+        registry.endTrace("t2n", { statusCode: 200 });
+
+        expect(error).toHaveBeenCalledTimes(1);
+        expect(String(error.mock.calls[0][0])).toMatch(missingInstrument);
+        await expect(registry.pluckSnapshot("t2n")).resolves.toBeUndefined();
+      });
+
+      it("keeps it as a failed request, unreported, once the decorator ran", async () => {
+        // A durable request-scoped provider whose constructor throws a 404:
+        // Nest fails the request while it resolves the handler's instance,
+        // before any guard or handler could record a span.
+        const error = vi
+          .spyOn((registry as unknown as { logger: Logger }).logger, "error")
+          .mockImplementation(() => undefined);
+        registry.markInstrumented();
+
+        startRequest("t2i");
+        registry.endTrace("t2i", { statusCode: 404 });
+
+        expect(error).not.toHaveBeenCalled();
+        const snapshot = (await registry.pluckSnapshot(
+          "t2i",
+        )) as RequestSnapshot;
+        expect(snapshot).toMatchObject({
+          operationId: "GET /orders",
+          traces: [],
+          attributes: { statusCode: 404 },
+        });
+        expect(snapshot).not.toHaveProperty("keptWithoutSpans");
+      });
+
+      it("drops a successful one, unreported, once the decorator ran", async () => {
+        // A handler `skipInstrumentation` left alone: nothing failed, and
+        // there is nothing to show.
+        const error = vi
+          .spyOn((registry as unknown as { logger: Logger }).logger, "error")
+          .mockImplementation(() => undefined);
+        registry.markInstrumented();
+
+        startRequest("t2s");
+        registry.endTrace("t2s", { statusCode: 200 });
+
+        expect(error).not.toHaveBeenCalled();
+        await expect(registry.pluckSnapshot("t2s")).resolves.toBeUndefined();
+      });
+
+      it("drops it, unreported, on a transport with no status code", async () => {
+        // A gateway event or a message pattern: kept, it would ship looking
+        // successful.
+        const error = vi
+          .spyOn((registry as unknown as { logger: Logger }).logger, "error")
+          .mockImplementation(() => undefined);
+        registry.markInstrumented();
+
+        startRequest("t2w");
+        registry.endTrace("t2w");
+
+        expect(error).not.toHaveBeenCalled();
+        await expect(registry.pluckSnapshot("t2w")).resolves.toBeUndefined();
+        expect(registry.hasTrace("t2w")).toBe(false);
+      });
     });
 
     it("holds nothing of a span-less trace it discards, whatever its logger records", async () => {
@@ -600,6 +673,24 @@ describe("OperationTraceRegistry", () => {
   });
 
   describe("errors", () => {
+    /** A root span per call, as calls made outside a live caller are. */
+    const failRootSpan = (traceId: string, error: Error | string) => {
+      const spanId = registry.internalStartTraceStep(
+        traceId,
+        "PriceService",
+        "find",
+        undefined,
+      );
+      registry.internalEndTraceStep(
+        traceId,
+        spanId,
+        "PriceService",
+        "find",
+        spanId,
+        error,
+      );
+    };
+
     it("attaches an error payload to the root span", async () => {
       startRequest("e1");
       const spanId = registry.internalStartTraceStep(
@@ -635,7 +726,7 @@ describe("OperationTraceRegistry", () => {
         undefined,
       );
       const error = new Error(
-        "connect failed: postgres://app:password=hunter2@db/orders",
+        "connect failed: postgres://app:hunter2@db/orders",
       );
       error.stack = `Error: ${error.message}\n    at Svc.root (/app/svc.ts:1:1)\n    at token=eyJhbGciOi.eyJzdWIiOi.sig`;
       registry.internalEndTraceStep(
@@ -654,12 +745,43 @@ describe("OperationTraceRegistry", () => {
       };
 
       expect(root.error!.message).toBe(
-        "connect failed: postgres://app:password=[REDACTED]",
+        "connect failed: postgres://app:[REDACTED]@db/orders",
       );
       expect(root.error!.stack).not.toContain("hunter2");
       expect(root.error!.stack).not.toContain("eyJhbGciOi");
       // The frames themselves survive: they are what the stack is for.
       expect(root.error!.stack).toContain("at Svc.root (/app/svc.ts:1:1)");
+    });
+
+    it("ships the stack without fixing the message in it", async () => {
+      startRequest("e-live");
+      const spanId = registry.internalStartTraceStep(
+        "e-live",
+        "Svc",
+        "root",
+        undefined,
+      );
+      const error = new Error("no person with national id 19850101-7731");
+      registry.internalEndTraceStep(
+        "e-live",
+        spanId,
+        "Svc",
+        "root",
+        spanId,
+        error,
+      );
+      registry.endTrace("e-live");
+
+      // What an exception filter does, after the root span has recorded the
+      // error: the stack it then logs must show the message it left.
+      error.message = "no person with national id <masked>";
+
+      expect(error.stack!.split("\n")[0]).toBe(
+        "Error: no person with national id <masked>",
+      );
+      const snapshot = await registry.pluckSnapshot("e-live");
+      const root = snapshot!.traces[0] as { error?: { stack?: string } };
+      expect(root.error!.stack).toContain("\n    at ");
     });
 
     it("ships the error verbatim once redaction is switched off", async () => {
@@ -685,6 +807,47 @@ describe("OperationTraceRegistry", () => {
       const root = snapshot!.traces[0] as { error?: { message: string } };
 
       expect(root.error!.message).toBe("password=hunter2");
+    });
+
+    describe("code frames", () => {
+      beforeEach(() => {
+        registry = new OperationTraceRegistry(als as never, true);
+      });
+
+      const codeFramesOf = async (traceId: string, error: Error) => {
+        startRequest(traceId);
+        failRootSpan(traceId, error);
+        registry.endTrace(traceId);
+        const snapshot = await registry.pluckSnapshot(traceId);
+        return (
+          snapshot!.traces[0].error as { codeFrames?: { file: string }[] }
+        ).codeFrames;
+      };
+
+      it("are read off a stack that opens with the error's own name", async () => {
+        // `NotFoundException: No such order`: the name is as much a part of
+        // the header the frames are found by as the message is.
+        const frames = await codeFramesOf(
+          "e-frames",
+          new NotFoundException("No such order"),
+        );
+
+        expect(frames?.[0].file).toContain("operation-trace.registry.spec");
+      });
+
+      it("are not read off a stack another error wrote", async () => {
+        // A wrapper - `GraphQLError` with an `originalError` - whose message
+        // ends the first line of the stack it took over, written from a
+        // message that quoted the request.
+        const cause = new Error(
+          `No order with id Lookup failed\n    at run (${fileURLToPath(import.meta.url)}:1:1)`,
+        );
+        const error = new Error("Lookup failed");
+        error.name = "GraphQLError";
+        error.stack = cause.stack;
+
+        expect(await codeFramesOf("e-taken-over", error)).toBeUndefined();
+      });
     });
 
     it("marks a nested span as failed without repeating the payload", async () => {
@@ -803,6 +966,84 @@ describe("OperationTraceRegistry", () => {
       expect(recorded.stack).toContain(
         error.stack!.slice(error.stack!.indexOf("\n    at ")),
       );
+    });
+
+    it("redacts no more of a long message and stack than it records, and a little past", async () => {
+      const redactor = new LogRedactor();
+      const redact = vi.spyOn(redactor, "redactMessage");
+      registry.configureRedaction(redactor);
+      startRequest("e-long-redacted");
+
+      failRootSpan(
+        "e-long-redacted",
+        new Error(`No product with sku ${"x".repeat(100_000)}`),
+      );
+      registry.endTrace("e-long-redacted", { statusCode: 404 });
+
+      const lengths = redact.mock.calls.map(([text]) => text.length);
+      expect(lengths.length).toBeGreaterThan(0);
+      expect(Math.max(...lengths)).toBeLessThanOrEqual(16 * 1024);
+      const snapshot = await registry.pluckSnapshot("e-long-redacted");
+      const recorded = snapshot!.error as { message: string; stack: string };
+      expect(recorded.message.length).toBeLessThanOrEqual(4 * 1024);
+      expect(recorded.message.startsWith("No product with sku xxx")).toBe(true);
+      expect(recorded.stack.length).toBeLessThanOrEqual(8 * 1024);
+      expect(recorded.stack).toContain("\n    at ");
+    });
+
+    describe("a secret that a cut before redacting splits", () => {
+      // Masking the long token in front shortens the text by more than is
+      // kept of it, which would bring the piece of the split secret - one no
+      // rule recognises - into what is recorded.
+      const secret = "SECRET-12345678";
+      const masked = `MASK_${"A".repeat(6_000)}`;
+      const textSplittingAt = (cut: number) => {
+        const prefix = `${masked} `;
+        const head = `${prefix}${"x".repeat(cut - prefix.length - 11)}`;
+        return `${head}${secret}${"y".repeat(50_000)}`;
+      };
+
+      beforeEach(() => {
+        registry.configureRedaction(
+          new LogRedactor({
+            useDefaultPatterns: false,
+            patterns: [/MASK_A+/, /SECRET-\d{8}/],
+          }),
+        );
+      });
+
+      it("records none of it from the message", async () => {
+        startRequest("e-split-message");
+        // Cut 8 kB in, before redacting.
+        failRootSpan("e-split-message", new Error(textSplittingAt(8 * 1024)));
+        registry.endTrace("e-split-message");
+
+        const snapshot = await registry.pluckSnapshot("e-split-message");
+        const recorded = snapshot!.error as { message: string; stack: string };
+        expect(recorded.message).not.toContain("SECRET-");
+        expect(recorded.message).not.toContain("MASK_");
+        expect(recorded.message.endsWith("... [truncated by observe]")).toBe(
+          true,
+        );
+        expect(recorded.stack).not.toContain("SECRET-");
+      });
+
+      it("records none of it from the stack", async () => {
+        startRequest("e-split-stack");
+        const error = new Error("Import failed");
+        // Cut 6 kB in, before redacting.
+        error.stack = `${textSplittingAt(6 * 1024)}\n    at ImportService.run (/app/import.service.ts:4:11)`;
+        failRootSpan("e-split-stack", error);
+        registry.endTrace("e-split-stack");
+
+        const snapshot = await registry.pluckSnapshot("e-split-stack");
+        const recorded = snapshot!.error as { stack: string };
+        expect(recorded.stack).not.toContain("SECRET-");
+        expect(recorded.stack).not.toContain("MASK_");
+        expect(recorded.stack).toContain(
+          "\n    at ImportService.run (/app/import.service.ts:4:11)",
+        );
+      });
     });
 
     describe("an error that cannot be read as text", () => {
@@ -1000,6 +1241,167 @@ describe("OperationTraceRegistry", () => {
         expect(rows[20].error).toBe(true);
         expect(rows[24].error).toBe(true);
       });
+
+      it("builds the details of at most 20 failed root spans", async () => {
+        const redact = countRedactions();
+        const warn = vi
+          .spyOn((registry as unknown as { logger: Logger }).logger, "warn")
+          .mockImplementation(() => undefined);
+        startRequest("e-roots");
+
+        // A resolver selected through a fragment opens no span of its own,
+        // so each provider call it makes - one per element of the client's
+        // list, each failure caught - is a root span.
+        for (let call = 0; call < 1_000; call++) {
+          failRootSpan("e-roots", new Error(`No price ${call}`));
+        }
+        registry.endTrace("e-roots", { statusCode: 200 });
+
+        expect(redact).toHaveBeenCalledTimes(40);
+        expect(warn).toHaveBeenCalledOnce();
+        const snapshot = await registry.pluckSnapshot("e-roots");
+        const errors = snapshot!.traces.map((span) => span.error);
+        expect(errors).toHaveLength(1_000);
+        expect(
+          errors.filter((error) => typeof error === "object"),
+        ).toHaveLength(20);
+        expect(errors.slice(20).every((error) => error === true)).toBe(true);
+        expect(snapshot!.error).toMatchObject({ message: "No price 0" });
+        expect(snapshot).not.toHaveProperty("capturedErrors");
+      });
+
+      it("draws on the budget captureError spent", async () => {
+        vi.spyOn(
+          (registry as unknown as { logger: Logger }).logger,
+          "warn",
+        ).mockImplementation(() => undefined);
+        startRequest("e-shared");
+        const root = registry.internalStartTraceStep(
+          "e-shared",
+          "ImportService",
+          "import",
+          undefined,
+        );
+        for (let row = 0; row < 20; row++) {
+          registry.captureError(
+            "e-shared",
+            root,
+            new Error(`row ${row} rejected`),
+            {},
+          );
+        }
+        // The root span already holds the details of one, and keeps them.
+        registry.internalEndTraceStep(
+          "e-shared",
+          root,
+          "ImportService",
+          "import",
+          root,
+          new Error("import failed"),
+        );
+        failRootSpan("e-shared", new Error("No price"));
+        registry.endTrace("e-shared");
+
+        const snapshot = await registry.pluckSnapshot("e-shared");
+        expect(snapshot!.traces[0].error).toMatchObject({
+          message: "row 19 rejected",
+        });
+        expect(snapshot!.traces[1].error).toBe(true);
+      });
+
+      it("reports the operation without details once the budget is spent on nested spans", async () => {
+        vi.spyOn(
+          (registry as unknown as { logger: Logger }).logger,
+          "warn",
+        ).mockImplementation(() => undefined);
+        startRequest("e-spent");
+        const root = registry.internalStartTraceStep(
+          "e-spent",
+          "ImportService",
+          "import",
+          undefined,
+        );
+        for (let row = 0; row < 20; row++) {
+          const spanId = registry.internalStartTraceStep(
+            "e-spent",
+            "ImportService",
+            "importRow",
+            root,
+          );
+          registry.captureError(
+            "e-spent",
+            spanId,
+            new Error(`row ${row} rejected`),
+            {},
+          );
+          registry.internalEndTraceStep(
+            "e-spent",
+            spanId,
+            "ImportService",
+            "importRow",
+            spanId,
+          );
+        }
+        registry.internalEndTraceStep(
+          "e-spent",
+          root,
+          "ImportService",
+          "import",
+          root,
+          new Error("import failed"),
+        );
+        registry.endTrace("e-spent");
+
+        const snapshot = (await registry.pluckSnapshot(
+          "e-spent",
+        )) as RequestSnapshot;
+        expect(snapshot.traces[0].error).toBe(true);
+        // Still a failure, by the status the root span's error gives it.
+        expect(snapshot.attributes?.statusCode).toBe(500);
+        expect(snapshot).not.toHaveProperty("error");
+      });
+
+      it("reports a root span's details when the first to start failed past the limit", async () => {
+        vi.spyOn(
+          (registry as unknown as { logger: Logger }).logger,
+          "warn",
+        ).mockImplementation(() => undefined);
+        startRequest("e-late");
+        // Started first and failed last, as concurrent calls may.
+        const first = registry.internalStartTraceStep(
+          "e-late",
+          "PriceService",
+          "find",
+          undefined,
+        );
+        for (let call = 0; call < 20; call++) {
+          failRootSpan("e-late", new Error(`No price ${call}`));
+        }
+        registry.internalEndTraceStep(
+          "e-late",
+          first,
+          "PriceService",
+          "find",
+          first,
+          new Error("No price, late"),
+        );
+        registry.endTrace("e-late");
+
+        const snapshot = await registry.pluckSnapshot("e-late");
+        expect(snapshot!.traces[0].error).toBe(true);
+        expect(snapshot!.error).toMatchObject({ message: "No price 0" });
+      });
+    });
+
+    it("reports the details of a root span after one that threw a primitive", async () => {
+      startRequest("e-primitive");
+      failRootSpan("e-primitive", "just a string");
+      failRootSpan("e-primitive", new Error("No price"));
+      registry.endTrace("e-primitive");
+
+      const snapshot = await registry.pluckSnapshot("e-primitive");
+      expect(snapshot!.traces[0].error).toBe(true);
+      expect(snapshot!.error).toMatchObject({ message: "No price" });
     });
 
     it("ignores a capture against an unknown trace", () => {
@@ -2540,6 +2942,24 @@ describe("OperationTraceRegistry", () => {
       // Cleanup runs on this path too, or a busy process accumulates a
       // snapshot per un-awaited call for the lifetime of the process.
       expect(registry.getActiveSpan("i2", "anything")).toBeUndefined();
+    }, 10_000);
+
+    it("does not leak the trace when shipping it without its open spans throws", async () => {
+      // A logger of the application's that throws on the warning.
+      vi.spyOn(
+        (registry as unknown as { logger: Logger }).logger,
+        "warn",
+      ).mockImplementation(() => {
+        throw new Error("log transport down");
+      });
+      startRequest("i-throws");
+      registry.internalStartTraceStep("i-throws", "Svc", "leaked", undefined);
+      registry.endTrace("i-throws");
+
+      await expect(registry.pluckSnapshot("i-throws")).rejects.toThrow(
+        "log transport down",
+      );
+      expect(registry.hasTrace("i-throws")).toBe(false);
     }, 10_000);
 
     it("warns once, not per span, when a trace ships without a span that outlived it", async () => {

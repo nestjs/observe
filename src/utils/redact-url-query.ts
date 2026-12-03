@@ -14,6 +14,15 @@ import {
  */
 const URL_ONLY_SENSITIVE_KEYS = new Set(["code", "state", "sig", "key"]);
 
+/**
+ * Whether a key is one of those only a URL makes sensitive. For a caller
+ * reading a URL somewhere this module does not - a query string quoted in
+ * an error message - which tests the shared list itself.
+ */
+export function isUrlOnlySensitiveKey(key: string): boolean {
+  return URL_ONLY_SENSITIVE_KEYS.has(normaliseKey(key));
+}
+
 export const REDACTED = "[REDACTED]";
 
 /** `REDACTED` as a URL carries it. */
@@ -82,25 +91,31 @@ export function redactUrlQuery(
     ? (key) => redactor.isSensitiveKey(key)
     : isSensitiveKeyByDefault;
   const isSensitive: KeyTest = (key) =>
-    URL_ONLY_SENSITIVE_KEYS.has(normaliseKey(key)) || isSharedSensitive(key);
+    isUrlOnlySensitiveKey(key) || isSharedSensitive(key);
 
   const redacted = redactUrl(url, isSensitive, isSharedSensitive, 0);
   return obfuscate ? redacted.replaceAll(obfuscate, REDACTED) : redacted;
 }
 
 /**
- * Rebuilds a RegExp with the global flag when it lacks one, keeping the
- * original otherwise. `replaceAll` refuses a non-global pattern outright -
- * inside a request hook, where that would answer every traced request with a
- * 500.
+ * A copy of a RegExp with the global flag. `replaceAll` refuses a non-global
+ * pattern outright - inside a request hook, where that would answer every
+ * traced request with a 500.
+ *
+ * Copied even when the flag is there already. A global pattern carries
+ * `lastIndex`, which every `replace` and `replaceAll` sets back to 0, and the
+ * object is the application's: an `exec()` loop it runs over the same
+ * pattern, recording something per match, would start again from the first
+ * match each time and never end.
  */
-export function toGlobalRegExp(
-  pattern: RegExp | undefined,
-): RegExp | undefined {
-  if (!pattern || pattern.global) {
+export function toGlobalRegExp<T extends RegExp | undefined>(pattern: T): T {
+  if (!pattern) {
     return pattern;
   }
-  return new RegExp(pattern.source, pattern.flags + "g");
+  return new RegExp(
+    pattern.source,
+    pattern.global ? pattern.flags : pattern.flags + "g",
+  ) as T;
 }
 
 function redactUrl(

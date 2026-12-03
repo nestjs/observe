@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger, OnModuleInit } from "@nestjs/common";
 import { DiscoveryService, MetadataScanner, ModuleRef } from "@nestjs/core";
 import { AsyncLocalStorage } from "async_hooks";
 import { ObserveAgentSharedBuffer } from "../agent/observe-agent.shared-buffer.js";
+import { rawReceiverOf } from "../instrument/raw-receiver.js";
 import {
   GraphQLResolveInfoLike,
   RequestSnapshot,
@@ -16,6 +17,10 @@ import { OperationTraceRegistry } from "../services/operation-trace.registry.js"
 import { TraceSamplerService } from "../services/trace-sampler.service.js";
 import { KeyOf } from "../types/key-of.type.js";
 import { setAgentHook } from "../utils/shared-hook-slot.util.js";
+import {
+  describePeerLoadError,
+  loadOptionalPeer,
+} from "../utils/optional-peer.util.js";
 import {
   parseGraphQLOperation,
   toResolveInfoLike,
@@ -114,13 +119,19 @@ interface OperationState {
   spanId: string;
   className: string;
   methodKey: string;
-  /** The caller this operation displaced, restored once it ends. */
+  /**
+   * The caller this operation displaced - for one of a batch, the caller the
+   * first of them displaced - restored once the last one open has ended.
+   */
   previousCallerId: string | undefined;
   store: Map<string, unknown> | undefined;
   /** Whether this service opened the trace, and therefore has to ship it. */
   ownsTrace: boolean;
   context: unknown;
-  /** Closed already: refused by the application's start hook. */
+  /**
+   * Closed already: by the end hook, or refused by the application's start
+   * hook. See `openOperationsByStore` too.
+   */
   ended?: boolean;
 }
 
@@ -169,6 +180,26 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
    * after the schema is built.
    */
   private resolverIndex: Map<string, ResolverHandler> | undefined;
+  /**
+   * The operations each async store has open, in the order they started.
+   *
+   * Usually one. A batched HTTP request (Apollo's `allowBatchedHttpRequests`)
+   * is the exception: its operations run at once in the one store the
+   * request has, so the caller a later one found there was the span of the
+   * one before it - a sibling, not a caller - and they end in any order.
+   * Nested that way, the trace was as deep as the client made the batch
+   * long, and a failure behind the first operation was on no root span, so
+   * the request was reported as a success.
+   *
+   * Beside the store rather than in it: a span's store is a copy of its
+   * caller's, and an operation started inside the copy really is a callee.
+   * Weakly keyed, so an unmatched start - see `onRequestEnd` - leaves
+   * nothing behind once the request's store is gone.
+   */
+  private readonly openOperationsByStore = new WeakMap<
+    object,
+    OperationState[]
+  >();
 
   constructor(
     private readonly asyncLocalStorage: AsyncLocalStorage<
@@ -183,6 +214,7 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
     private readonly discoveryService: DiscoveryService,
     private readonly metadataScanner: MetadataScanner,
   ) {
+    this.patchResolversExplorer();
     // Attempted twice, and idempotent, because `GraphQLModule` may be
     // instantiated on either side of this service. Whichever module Nest
     // reaches first, one of the two attempts lands: if GraphQLModule came
@@ -276,6 +308,88 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
   }
 
   /**
+   * Has `@nestjs/graphql` apply a resolver's methods to the instance itself
+   * where the instrumentation proxy cannot be their receiver.
+   *
+   * The explorer reads each `@Query`, `@Mutation`, `@Subscription` and
+   * `@ResolveField` method off the class prototype and applies it to the
+   * instance the container holds, which is the proxy. For a class with
+   * private members (`this.#x`), whose methods only the instance itself can
+   * run against, the first such read threw: the proxy only helps the methods
+   * read through it. `createContextCallback` is where every one of them is
+   * paired with its instance, the field resolvers' fast path included, so
+   * that is where the instance behind the proxy is handed over instead -
+   * what the explorer would have held without the agent. Only the receiver
+   * changes: the method is still the class's own, so `getHandler()`, guards,
+   * pipes and interceptors see what they saw before, and no span is added,
+   * as none is for any other resolver. A request-scoped resolver reads its
+   * method through the instance already, and is left alone.
+   *
+   * Patched on the prototype from the constructor, which Nest runs before any
+   * `onModuleInit`, `GraphQLModule`'s included, where the explorer does its
+   * work - synchronously, for the reason given on `loadOptionalPeer`. The
+   * original is parked under a symbol, so a second agent replaces the wrapper
+   * instead of wrapping it again.
+   */
+  private patchResolversExplorer(): void {
+    type Explorer = { ResolversExplorerService?: ResolversExplorerLike };
+    // The entry point first, although it does not export the explorer: the
+    // explorer's file sits on an import cycle that only resolves when the
+    // package is entered the way an application enters it. Loaded on its
+    // own, it throws "Cannot access 'ResolversExplorerService' before
+    // initialization".
+    const entryPoint = loadOptionalPeer<Explorer>("@nestjs/graphql");
+    if (!entryPoint.installed || !entryPoint.module) {
+      // An optional peer; absent, or unable to load, it serves no resolvers.
+      return;
+    }
+    let explorer = entryPoint.module.ResolversExplorerService;
+    let loadError: unknown;
+    if (!explorer) {
+      const deepPath = loadOptionalPeer<Explorer>(
+        "@nestjs/graphql",
+        "@nestjs/graphql/dist/services/resolvers-explorer.service.js",
+      );
+      if (deepPath.installed) {
+        explorer = deepPath.module?.ResolversExplorerService;
+        loadError = deepPath.error;
+      }
+    }
+    const prototype = explorer?.prototype;
+    const originalCreate = (prototype?.[ORIGINAL_CREATE_CONTEXT_CALLBACK] ??
+      prototype?.createContextCallback) as CreateContextCallback | undefined;
+    if (!prototype || typeof originalCreate !== "function") {
+      // Worth saying out loud: the symptom otherwise is a resolver that
+      // fails on its own private members for no visible reason.
+      const cause = loadError ? `: ${describePeerLoadError(loadError)}` : "";
+      this.logger.warn(
+        `The installed version of @nestjs/graphql does not expose 'ResolversExplorerService.createContextCallback', so resolvers that use private members (#field) will throw when instrumented${cause}. Skipping patching.`,
+      );
+      return;
+    }
+    prototype[ORIGINAL_CREATE_CONTEXT_CALLBACK] = originalCreate;
+
+    prototype.createContextCallback = function (
+      this: unknown,
+      instance: object,
+      resolverPrototype: unknown,
+      wrapper: unknown,
+      ...rest: unknown[]
+    ) {
+      // rest: [moduleRef, resolver, isRequestScoped, transform]
+      const receiver =
+        rest[2] === true ? instance : resolverReceiverOf(instance, wrapper);
+      return originalCreate.call(
+        this,
+        receiver,
+        resolverPrototype,
+        wrapper,
+        ...rest,
+      );
+    };
+  }
+
+  /**
    * The start hook the host is given: this service's part first, so the span
    * covers the application's hook, then the application's, whose result is
    * kept for its own end hook.
@@ -358,6 +472,24 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
       operationName,
     });
 
+    const store = this.asyncLocalStorage.getStore();
+    // The registry key, where the transport in front gave the request one
+    // of its own; the trace id otherwise, which is then the key as well.
+    const traceId =
+      store?.get(TRACE_REGISTRY_KEY as KeyOf<Store>) ??
+      store?.get(this.options.traceIdKey);
+
+    if (traceId) {
+      // Ahead of `ignore`, as every other transport does: what a resolver
+      // reads back with `TracerService.getAttribute` must not depend on
+      // whether the operation is recorded. `ignore` is asked about the
+      // document's first root field, which the client picks, and the
+      // resolvers of the fields behind it run all the same. With no
+      // transport in front there is no store yet; `startAsOperation` opens
+      // one and sets them there.
+      this.applyAttributes(info, ctx.context);
+    }
+
     if (
       shouldIgnoreSafely(
         this.options.graphql?.ignore,
@@ -367,6 +499,21 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
         "graphql",
       )
     ) {
+      if (traceId && !this.operationTraceRegistry.hasOperationId(traceId)) {
+        // Not opening the operation's span is not enough where a transport
+        // in front opened a trace for the request, which it did before the
+        // operation was known. Left open, it went on recording every
+        // provider, guard and outbound call the operation made, failures
+        // with their stacks and headers included, and shipped them as
+        // `/graphql`. Dropped, the request goes on as one `http.ignore`
+        // excluded: its store keeps the key, and nothing is registered
+        // under it. Only while nothing has named the trace, though: a
+        // route handler that runs the operation in-process, or a batch an
+        // operation that is recorded leads, keeps its trace. The trace is
+        // the request's, so a batch an ignored operation leads is not
+        // recorded at all.
+        this.operationTraceRegistry.abandonTrace(traceId);
+      }
       return undefined;
     }
 
@@ -381,13 +528,6 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
     const attributes: RequestSnapshot["attributes"] = {
       originalUrl: parsed.sanitizedDocument,
     };
-
-    const store = this.asyncLocalStorage.getStore();
-    // The registry key, where the transport in front gave the request one
-    // of its own; the trace id otherwise, which is then the key as well.
-    const traceId =
-      store?.get(TRACE_REGISTRY_KEY as KeyOf<Store>) ??
-      store?.get(this.options.traceIdKey);
 
     if (traceId) {
       return this.startWithinRequest(
@@ -432,13 +572,15 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
     state.ended = true;
 
     if (state.store) {
-      // Handing the request back whatever owned it before this operation. The
-      // store is shared by reference across the request, so this is a real
-      // restore rather than a scoped one.
-      if (state.previousCallerId === undefined) {
+      // Handing the request to an operation of its still open, or back to
+      // whatever owned it before them. The store is shared by reference
+      // across the request, so this is a real restore rather than a scoped
+      // one.
+      const callerId = this.closeOperation(state, state.store);
+      if (callerId === undefined) {
         state.store.delete(CALLER_METADATA_KEY);
       } else {
-        state.store.set(CALLER_METADATA_KEY, state.previousCallerId);
+        state.store.set(CALLER_METADATA_KEY, callerId);
       }
     }
 
@@ -472,7 +614,6 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
     info: GraphQLResolveInfoLike,
     ctx: GqlRequestStartContext,
   ): OperationState | undefined {
-    this.applyAttributes(info, ctx.context);
     this.operationTraceRegistry.addGraphQLMetadataToTrace(traceId, {
       operationId,
       tags: this.options.graphql?.tags,
@@ -565,9 +706,15 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
     const methodKey = handler?.methodKey ?? info.fieldName;
 
     const store = this.asyncLocalStorage.getStore();
-    const previousCallerId = store?.get(CALLER_METADATA_KEY) as
-      | string
-      | undefined;
+    // With another operation open in this store, the caller the store names
+    // is that operation: the one before this in a batch. This one takes the
+    // caller that one took instead, which makes the operations of a batch
+    // siblings - each a root span of the request, reporting its own failure.
+    const openOperations = store && this.openOperationsByStore.get(store);
+    const sibling = openOperations?.at(-1);
+    const previousCallerId = sibling
+      ? sibling.previousCallerId
+      : (store?.get(CALLER_METADATA_KEY) as string | undefined);
 
     const spanId = this.operationTraceRegistry.internalStartTraceStep(
       traceId,
@@ -584,7 +731,7 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
 
     store?.set(CALLER_METADATA_KEY, spanId);
 
-    return {
+    const state: OperationState = {
       traceId,
       spanId,
       className,
@@ -594,6 +741,43 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
       ownsTrace,
       context: ctx.context,
     };
+    if (openOperations) {
+      openOperations.push(state);
+    } else if (store) {
+      this.openOperationsByStore.set(store, [state]);
+    }
+    return state;
+  }
+
+  /**
+   * Takes the operations that have ended off the ones a store has open, and
+   * returns the caller the store names from here on.
+   *
+   * While another operation is open there, that is the one of them that
+   * started last, whichever just ended: the work still running in the store
+   * belongs to an open operation, and a slot emptied or left naming an ended
+   * span put it at the root of the trace, beside the operation, and had
+   * `activeSpan()` find nothing. Once the last has ended, it is the caller
+   * they displaced.
+   */
+  private closeOperation(
+    state: OperationState,
+    store: Map<string, unknown>,
+  ): string | undefined {
+    const openOperations = this.openOperationsByStore.get(store);
+    // Ended ones are dropped once nothing open is left above them, so a batch
+    // that ends in the order it started does not search the list every time.
+    while (openOperations?.at(-1)?.ended) {
+      openOperations.pop();
+    }
+    const current = openOperations?.at(-1);
+    if (current) {
+      return current.spanId;
+    }
+    this.openOperationsByStore.delete(store);
+    // The same for every operation of a batch: each later one took it from
+    // the one before.
+    return state.previousCallerId;
   }
 
   /**
@@ -744,6 +928,7 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
       store,
       this.logger,
       "graphql",
+      this.options.traceIdKey,
     );
   }
 }
@@ -832,4 +1017,48 @@ function toRefusal(first: GqlError, error: object): Error {
     },
   });
   return refusal;
+}
+
+type CreateContextCallback = (
+  instance: object,
+  prototype: unknown,
+  wrapper: unknown,
+  ...rest: unknown[]
+) => unknown;
+
+/** The `ResolversExplorerService` surface patched here, structurally typed. */
+interface ResolversExplorerLike {
+  prototype?: {
+    createContextCallback?: CreateContextCallback;
+    [key: symbol]: unknown;
+  };
+}
+
+const ORIGINAL_CREATE_CONTEXT_CALLBACK = Symbol.for(
+  "nestjs.observe.graphql.createContextCallback",
+);
+
+/**
+ * The instance `@nestjs/graphql` applies a resolver's methods to: the one
+ * behind the instrumentation proxy for a class whose methods cannot run
+ * against the proxy, the container's own for every other.
+ *
+ * Only for a resolver registered under its own class. Nest finds the module
+ * of one registered under another token
+ * (`{ provide: "TOKEN", useClass: Resolver }`) by looking for the instance
+ * the container holds, and with any other it finds none: the resolver would
+ * run with the guards, pipes and interceptors that module provides silently
+ * left out. Such a resolver keeps the proxy, and still fails on its private
+ * members.
+ */
+function resolverReceiverOf(instance: object, wrapper: unknown): object {
+  const receiver = rawReceiverOf(instance);
+  if (receiver === undefined) {
+    return instance;
+  }
+  const token = (wrapper as { token?: unknown } | null | undefined)?.token;
+  return typeof token === "function" &&
+    token.prototype === Object.getPrototypeOf(receiver)
+    ? receiver
+    : instance;
 }

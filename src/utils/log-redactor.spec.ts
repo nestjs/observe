@@ -203,12 +203,65 @@ describe("LogRedactor", () => {
       }
     });
 
+    it.each([
+      [
+        "GET https://maps.example/places/search?q=pizza&key=AIzaSy_FAKE_0123456789abc failed with 403",
+        "GET https://maps.example/places/search?q=pizza&key=[REDACTED] failed with 403",
+      ],
+      [
+        "fetch https://cdn.example/f.pdf?sv=2024&sig=Zm9vYmFy%3D&se=2026 failed",
+        "fetch https://cdn.example/f.pdf?sv=2024&sig=[REDACTED]&se=2026 failed",
+      ],
+      // Neither `code` nor `state` contains a stem of the shared list.
+      [
+        "OAuth callback /cb?code=4/0AY0e-g7abc&state=xyz123 rejected",
+        "OAuth callback /cb?code=[REDACTED]&state=[REDACTED] rejected",
+      ],
+      ["/cb#state=xyz123&code=abc", "/cb#state=[REDACTED]&code=[REDACTED]"],
+    ])(
+      "masks what only a URL makes sensitive in a quoted query: %s",
+      (line, expected) => {
+        expect(redactor.redactMessage(line)).toBe(expected);
+      },
+    );
+
+    it("masks a command's option named as a credential", () => {
+      expect(
+        redactor.redactMessage(
+          "Command failed: mysqldump --user=backup --password=Nightly-77 orders",
+        ),
+      ).toBe(
+        "Command failed: mysqldump --user=backup --password=[REDACTED] orders",
+      );
+    });
+
+    it.each([
+      "exit code=42 state=open",
+      "code: 42, state: 'open'",
+      "if (a&&state=1) return",
+      "sort key=name",
+      "?code = 42",
+    ])("leaves %s, which is no query string, alone", (line) => {
+      expect(redactor.redactMessage(line)).toBe(line);
+    });
+
     it("masks a value behind colour codes", () => {
       expect(
         redactor.redactMessage(
           "{ password: \x1b[32m'hunter2-9f3c'\x1b[39m, card: \x1b[33m4111111111111111\x1b[39m }",
         ),
       ).toBe("{ password: [REDACTED], card: [REDACTED] }");
+    });
+
+    it("masks a value behind an escape a client left unfinished", () => {
+      // What an error on a trace says when a client's tenant name ends in
+      // `ESC [;`: stripping it must not take the `P` of the key after it.
+      const output = redactor.redactMessage(
+        "Cannot read from Server=db;User Id=tenant_acme\x1b[;Password=22d0274d8dd6;Encrypt=true",
+      );
+
+      expect(output).not.toContain("22d0274d8dd6");
+      expect(output).toContain("Password=[REDACTED];Encrypt=true");
     });
 
     it.each([
@@ -287,6 +340,82 @@ describe("LogRedactor", () => {
       expect(redactor.redactMessage("Bearer of bad news")).toBe(
         "Bearer of bad news",
       );
+    });
+  });
+
+  describe("URL credentials", () => {
+    it.each([
+      [
+        "connect failed: postgres://app:hunter2@db:5432/orders",
+        "connect failed: postgres://app:[REDACTED]@db:5432/orders",
+      ],
+      ["redis://:hunter2@cache:6379", "redis://:[REDACTED]@cache:6379"],
+      [
+        "mongodb+srv://root:hunter2@cluster0.example.net/test?retryWrites=true",
+        "mongodb+srv://root:[REDACTED]@cluster0.example.net/test?retryWrites=true",
+      ],
+      // What `child_process` says of a failed command.
+      [
+        "Command failed: git ls-remote https://deploy:Zk4vTq9LmW2xJr8n@127.0.0.1:9/acme/orders.git",
+        "Command failed: git ls-remote https://deploy:[REDACTED]@127.0.0.1:9/acme/orders.git",
+      ],
+      [
+        "primary amqp://app:hunter2@mq-1:5672 replica amqp://app:hunter3@mq-2:5672",
+        "primary amqp://app:[REDACTED]@mq-1:5672 replica amqp://app:[REDACTED]@mq-2:5672",
+      ],
+    ])("masks the password in %s", (line, expected) => {
+      expect(redactor.redactMessage(line)).toBe(expected);
+    });
+
+    it.each([
+      "https://svc:hunt@er2@api.example.com/v1",
+      "Failed to parse URL from https://svc:hunt#er2@api.example.com/v1",
+      "Invalid URL: ws://svc:hunt?er2@api.example.com/v1",
+    ])("masks a password with a character it never escaped: %s", (line) => {
+      // The URL that does not parse is the one an error quotes, and it does
+      // not parse because of what is in its password.
+      const output = redactor.redactMessage(line);
+
+      expect(output).not.toContain("hunt");
+      expect(output).not.toContain("er2");
+      expect(output).toContain("://svc:[REDACTED]@api.example.com/v1");
+    });
+
+    it.each([
+      "GET http://localhost:4873/@nestjs/observe 404",
+      "https://deploy@git.example.com:8443/acme/orders.git",
+      "git+ssh://git@github.com:nestjs/observe.git",
+      "https://api.example.com:8443/users?email=kamil@example.com",
+      "http://localhost:3000?email=kamil@example.com",
+      "    at handler (file:///app/node_modules/@nestjs/core/router.js:12:3)",
+      '{"origin":"http://localhost:3000","email":"kamil@example.com"}',
+      "listening on http://[::1]:3000 (kamil@example.com)",
+    ])("leaves %s as it was", (line) => {
+      // A port, a scoped package or an address further on is no password.
+      expect(redactor.redactMessage(line)).toBe(line);
+    });
+
+    it("masks the password of a URL written as a literal in source", () => {
+      expect(
+        redactor.redactSource([
+          'const url = "postgres://app:hunter2@db/orders";',
+          "const built = `postgres://${user}:${pass}@${host}/orders`;",
+        ]),
+      ).toEqual([
+        'const url = "postgres://app:[REDACTED]@db/orders";',
+        "const built = `postgres://${user}:${pass}@${host}/orders`;",
+      ]);
+    });
+
+    it("reads a run of URL-like text in linear time", () => {
+      const startedAt = performance.now();
+
+      redactor.redactMessage("://a:".repeat(65_536) + "b".repeat(65_536));
+      redactor.redactMessage("a://b:c".repeat(65_536));
+      redactor.redactMessage("://a:" + "b@".repeat(65_536) + " ");
+      redactor.redactMessage("://" + "a".repeat(131_072));
+
+      expect(performance.now() - startedAt).toBeLessThan(500);
     });
   });
 
@@ -646,6 +775,133 @@ describe("LogRedactor", () => {
       expect(redactor.redactSource(lines)).toEqual(lines);
     });
 
+    it.each([
+      [
+        'const feed = "https://rates.internal/latest?base=USD&token=9f8e7d6c5b4a";',
+        'const feed = "https://rates.internal/latest?base=USD&token=[REDACTED]";',
+      ],
+      [
+        'const dsn = "Server=db.internal;User Id=app;Password=0rders-Pr0d;Encrypt=true";',
+        'const dsn = "Server=db.internal;User Id=app;Password=[REDACTED];Encrypt=true";',
+      ],
+      [
+        "execSync('mysqldump --user=backup --password=Nightly-Dump-77 orders');",
+        "execSync('mysqldump --user=backup --password=[REDACTED] orders');",
+      ],
+      [
+        "const url = `${base}/v1?api_key=sk_live_abc123&page=${page}`;",
+        "const url = `${base}/v1?api_key=[REDACTED]&page=${page}`;",
+      ],
+      [
+        "const u = `/places?key=AIzaSy_abc${suffix}`;",
+        "const u = `/places?key=[REDACTED]${suffix}`;",
+      ],
+      [
+        "// DB_PASSWORD=hunter2 until the vault is wired up",
+        "// DB_PASSWORD=[REDACTED] until the vault is wired up",
+      ],
+      [
+        "/* fallback: secret=hunter2*/ connect();",
+        "/* fallback: secret=[REDACTED]*/ connect();",
+      ],
+      [
+        'const header = "Authorization: Basic dTpw";',
+        'const header = "Authorization: [REDACTED]";',
+      ],
+      // JSON inside a string: the value is quoted, with escaped quotes.
+      [
+        String.raw`const body = "{\"password\":\"hunter2\"}";`,
+        String.raw`const body = "{\"password\":[REDACTED]}";`,
+      ],
+      [
+        String.raw`const body = '{\'token\': \'9f8e7d6c\'}';`,
+        String.raw`const body = '{\'token\': [REDACTED]}';`,
+      ],
+    ])(
+      "masks a pair inside a string or comment as a message's: %s",
+      (line, expected) => {
+        // The same text in the error's message is masked by the free-text
+        // rule; the frame quoting the line must not send it as written.
+        expect(redactor.redactSource([line])).toEqual([expected]);
+      },
+    );
+
+    it.each([
+      'const header = "Authorization: " + credentials;',
+      "this.logger.debug('password=' + mask(password));",
+      "const url = `/login?token=${token}`;",
+      "/* don't */ const token = await sign(user);",
+      "const msg = `ok ${ { a: 1 }.a }`; const token = await sign(user);",
+      "const s = 'it' + \"s\"; if (password !== confirmation) {",
+    ])("leaves %s as it was", (line) => {
+      // Code, or where a string ends: no value to mask.
+      expect(redactor.redactSource([line])).toEqual([line]);
+    });
+
+    it("reads a string that is not closed on its line as ending there", () => {
+      const lines = [
+        "const re = /'/;",
+        "const token = await sign(user);",
+        'const dsn = "Password=hunter2;";',
+      ];
+
+      expect(redactor.redactSource(lines)).toEqual([
+        "const re = /'/;",
+        "const token = await sign(user);",
+        'const dsn = "Password=[REDACTED];";',
+      ]);
+    });
+
+    it("reads a template literal and a block comment across lines", () => {
+      const lines = [
+        "const config = `",
+        "  token=9f8e7d6c5b4a",
+        "`;",
+        "/*",
+        " * password=hunter2",
+        " */",
+        "const token = await sign(user);",
+      ];
+
+      expect(redactor.redactSource(lines)).toEqual([
+        "const config = `",
+        "  token=[REDACTED]",
+        "`;",
+        "/*",
+        " * password=[REDACTED]",
+        " */",
+        "const token = await sign(user);",
+      ]);
+    });
+
+    it("masks a quoted secret after a frame starts inside a template literal", () => {
+      // The frame's first lines are the end of a query, so its closing
+      // backtick reads as an opening one - and a quote there may be a
+      // string's end as well as a value's start. It is taken for a value.
+      const lines = [
+        "    WHERE id = $1",
+        "  `;",
+        "  const apiKey = `sk_live_abcdef`;",
+      ];
+
+      expect(redactor.redactSource(lines)).toEqual([
+        "    WHERE id = $1",
+        "  `;",
+        "  const apiKey = [REDACTED];",
+      ]);
+    });
+
+    it("reads a frame of quotes and comments in linear time", () => {
+      const startedAt = performance.now();
+
+      redactor.redactSource(['"' + String.raw`\"token=a`.repeat(30_000)]);
+      redactor.redactSource(["`${".repeat(30_000) + "token=a"]);
+      redactor.redactSource(["/* token=a ".repeat(30_000)]);
+      redactor.redactSource(['"token=a&'.repeat(30_000)]);
+
+      expect(performance.now() - startedAt).toBeLessThan(500);
+    });
+
     it("keeps the line count when a match spans lines", () => {
       const lines = [
         "const key = `-----BEGIN PRIVATE KEY-----",
@@ -708,6 +964,25 @@ describe("LogRedactor", () => {
 
       expect(output).not.toContain("CUST-1");
       expect(output).not.toContain("CUST-2");
+    });
+
+    it("never moves the lastIndex of a caller's own global pattern", () => {
+      // The application may be in the middle of an exec() loop over the very
+      // object it handed in, logging a line per match.
+      const pattern = /CUST-\d+/g;
+      const custom = new LogRedactor({ patterns: [pattern] });
+      const text = "CUST-1 and CUST-2";
+
+      const found: string[] = [];
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(text)) && found.length < 3) {
+        found.push(match[0]);
+        custom.redactMessage(`matched ${match[0]}`);
+        custom.redactSource([`const id = "${match[0]}";`]);
+      }
+
+      expect(found).toEqual(["CUST-1", "CUST-2"]);
+      expect(custom.redactMessage("CUST-3")).toBe("[REDACTED]");
     });
 
     it("can turn the defaults off entirely", () => {

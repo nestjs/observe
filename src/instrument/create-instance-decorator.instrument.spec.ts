@@ -1,11 +1,31 @@
 import * as common from "@nestjs/common";
-import { ParseFilePipe, ParseIntPipe, ValidationPipe } from "@nestjs/common";
+import {
+  ExecutionContext,
+  ParseFilePipe,
+  ParseIntPipe,
+  ValidationPipe,
+} from "@nestjs/common";
 import { Reflector } from "@nestjs/core";
+import {
+  ThrottlerException,
+  ThrottlerGuard,
+  ThrottlerStorageService,
+} from "@nestjs/throttler";
 import { AsyncLocalStorage } from "async_hooks";
 import { EventEmitter } from "events";
 import { Cluster, Redis } from "ioredis";
 import { Db, MongoClient } from "mongodb";
+import { CALLER_METADATA_KEY } from "../observe.constants.js";
+import {
+  createHmac,
+  createSecretKey,
+  subtle,
+  X509Certificate,
+} from "node:crypto";
+import { PassThrough } from "node:stream";
+import { promisify } from "node:util";
 import { OperationTraceRegistry } from "../services/operation-trace.registry.js";
+import { TracerService } from "../services/tracer.service.js";
 import { createInstanceDecorator } from "./create-instance-decorator.instrument.js";
 
 const TRACE_ID_KEY = "traceId";
@@ -261,10 +281,14 @@ describe("createInstanceDecorator", () => {
       const long = lookUp("a".repeat(2_000));
       long.message = "changed";
       expect(long.stack).toMatch(/^Error: changed\n/);
+      // Not relabelled: the stack was never looked at.
+      expect(long.stack).toContain("Proxy.find");
 
+      // Relabelled, from frames written with a stand-in for the message, so
+      // its first line still follows the message - see `readStack`.
       const short = lookUp("a");
       short.message = "changed";
-      expect(short.stack).toMatch(/^Error: No user named "a"\n/);
+      expect(short.stack).toMatch(/^Error: changed\n/);
       expect(short.stack).not.toContain("Proxy.find");
     });
 
@@ -299,6 +323,56 @@ describe("createInstanceDecorator", () => {
       });
 
       expect(caught).toBe(thrown);
+    });
+
+    it("leaves the message in the stack for a caller to change", async () => {
+      class RegisterClient {
+        async lookup(id: string): Promise<never> {
+          throw new Error(`no person with national id ${id}`);
+        }
+      }
+      class PeopleService {
+        constructor(private readonly register: RegisterClient) {}
+
+        async find(id: string) {
+          try {
+            return await this.register.lookup(id);
+          } catch (error) {
+            (error as Error).message = "no person with national id <masked>";
+            throw error;
+          }
+        }
+      }
+
+      // A registry that does not look at the error, as the real one does not
+      // for a span under another: the one above reads `stack` like a logger.
+      const decorateQuietly = createInstanceDecorator(
+        als,
+        {
+          internalStartTraceStep: () => "step",
+          internalEndTraceStep: () => undefined,
+        } as unknown as OperationTraceRegistry,
+        { traceIdKey: TRACE_ID_KEY, skipInstrumentation: () => false },
+      );
+      const register = decorateQuietly(new RegisterClient()) as RegisterClient;
+      const people = decorateQuietly(
+        new PeopleService(register),
+      ) as PeopleService;
+
+      const error = await withTrace(() =>
+        people.find("19850101-7731").catch((err: Error) => err),
+      );
+
+      // Relabelling `lookup`'s frame read the stack before `find` masked the
+      // message. V8 writes the first line at the first read, so a plain read
+      // there left the id in it for whoever logs the error.
+      expect(error.stack).not.toContain("19850101-7731");
+      expect(error.stack!.split("\n")[0]).toBe(
+        "Error: no person with national id <masked>",
+      );
+      expect(error.stack).toContain("RegisterClient.lookup");
+      expect(error.stack).toContain("PeopleService.find");
+      expect(error.stack).not.toContain("Proxy.");
     });
 
     it("keeps the original method name on the returned wrapper", () => {
@@ -501,6 +575,74 @@ describe("createInstanceDecorator", () => {
         expect(endedSteps[0].error).toBe(failure);
       });
 
+      describe("for a promise with a `then` of its own", () => {
+        /** In the style of `p-lazy`: the work starts on the first `then`. */
+        class LazyPromise<T> extends Promise<T> {
+          private started?: Promise<T>;
+
+          constructor(private readonly work: () => T) {
+            super((resolve) => resolve(undefined as T));
+          }
+
+          // Promise's species is this class, whose constructor takes no
+          // executor; the promises `then` derives are plain ones.
+          static override get [Symbol.species]() {
+            return Promise;
+          }
+
+          // oxlint-disable-next-line unicorn/no-thenable -- overriding `then` is the point of the test
+          override then<A = T, B = never>(
+            onFulfilled?: ((value: T) => A | PromiseLike<A>) | null,
+            onRejected?: ((reason: unknown) => B | PromiseLike<B>) | null,
+          ): Promise<A | B> {
+            this.started ??= new Promise<T>((resolve) => resolve(this.work()));
+            return this.started.then(onFulfilled, onRejected);
+          }
+        }
+
+        it("never starts a lazy promise the caller does not", async () => {
+          let runs = 0;
+          const original = new LazyPromise(() => `run ${++runs}`);
+          const service = decorate(new PromiseService()) as PromiseService;
+
+          const returned = withTrace(() => service.withMember(original));
+          await settle();
+
+          expect(returned).toBe(original);
+          expect(runs).toBe(0);
+        });
+
+        it("ends the span with the call, as for any other thenable", () => {
+          const service = decorate(new PromiseService()) as PromiseService;
+
+          void withTrace(() => service.withMember(new LazyPromise(() => "p")));
+
+          expect(endedSteps).toEqual([{ spanId: "PromiseService#withMember" }]);
+        });
+
+        it("leaves starting it, and its outcome, to the caller", async () => {
+          let runs = 0;
+          const failure = new Error("rejected");
+          const service = decorate(new PromiseService()) as PromiseService;
+
+          await expect(
+            withTrace(() =>
+              service.withMember(new LazyPromise(() => `run ${++runs}`)),
+            ),
+          ).resolves.toBe("run 1");
+          await expect(
+            withTrace(() =>
+              service.withMember(
+                new LazyPromise<string>(() => {
+                  throw failure;
+                }),
+              ),
+            ),
+          ).rejects.toBe(failure);
+          expect(runs).toBe(1);
+        });
+      });
+
       describe.each<
         [string, (service: PromiseService, promise: Promise<string>) => unknown]
       >([
@@ -612,6 +754,32 @@ describe("createInstanceDecorator", () => {
       expect(startedSteps).toEqual([
         { className: "UserService", methodName: "findAll" },
       ]);
+    });
+
+    it("scopes the caller to the call, and not the attributes set in it", () => {
+      // The call runs in a copy of its caller's store, made so it can name
+      // its span as the caller. What a guard sets there with `setAttribute`
+      // is for the handler that runs after it.
+      const tracer = new TracerService(
+        {} as never,
+        als as never,
+        {} as never,
+        { traceIdKey: TRACE_ID_KEY } as never,
+      );
+      class TenantGuard {
+        canActivate() {
+          tracer.setAttribute("tenantId", "acme");
+          return als.getStore()!.get(CALLER_METADATA_KEY);
+        }
+      }
+      const guard = decorate(new TenantGuard()) as TenantGuard;
+
+      withTrace(() => {
+        expect(guard.canActivate()).toBe("step-1");
+
+        expect(als.getStore()!.has(CALLER_METADATA_KEY)).toBe(false);
+        expect(tracer.getAttribute("tenantId")).toBe("acme");
+      });
     });
 
     it("never instruments Nest's Reflector", () => {
@@ -977,6 +1145,58 @@ describe("createInstanceDecorator", () => {
       expect(withTrace(() => wrapped.Legacy)).toBe(Legacy);
     });
 
+    describe("that nothing tells from a plain function", () => {
+      // The error types of jsonwebtoken, and of anything else built with
+      // `util.inherits`: an ES5-style constructor whose prototype holds
+      // nothing but `constructor`. Handed out as a wrapper in its place,
+      // every `instanceof` against it was false and `new` ran it against
+      // the provider.
+      const makeErrorType = () => {
+        const TokenError = function (this: Error, message: string) {
+          this.message = message;
+        } as unknown as new (message: string) => Error;
+        TokenError.prototype = Object.create(Error.prototype) as Error;
+        TokenError.prototype.constructor = TokenError;
+        return TokenError;
+      };
+
+      it("answers `instanceof` as the constructor itself does", () => {
+        const raw = { TokenError: makeErrorType() };
+        const wrapped = decorate(raw) as typeof raw;
+        const error = new raw.TokenError("jwt expired");
+
+        expect(error instanceof wrapped.TokenError).toBe(true);
+        expect(withTrace(() => error instanceof wrapped.TokenError)).toBe(true);
+        expect(new Error("other") instanceof wrapped.TokenError).toBe(false);
+      });
+
+      it("constructs with `new`, not against the provider", () => {
+        const raw = { TokenError: makeErrorType() };
+        const wrapped = decorate(raw) as typeof raw;
+
+        const error = withTrace(() => new wrapped.TokenError("jwt expired"));
+
+        expect(error).toBeInstanceOf(raw.TokenError);
+        expect(error.message).toEqual("jwt expired");
+        expect(raw).not.toHaveProperty("message");
+        expect(startedSteps).toEqual([]);
+      });
+
+      it("keeps what hangs off the function under a symbol", () => {
+        // `util.promisify` finds a function's own promise-returning form
+        // there, as `child_process.execFile` has one.
+        const execFile = (done: (err: null, stdout: string) => void) =>
+          done(null, "out");
+        const promisified = () => Promise.resolve({ stdout: "out" });
+        Object.defineProperty(execFile, promisify.custom, {
+          value: promisified,
+        });
+        const wrapped = decorate({ execFile }) as { execFile: typeof execFile };
+
+        expect(promisify(wrapped.execFile)).toBe(promisified);
+      });
+    });
+
     it("keeps handing the constructor out untouched on later reads", () => {
       const raw = { Promise };
       const wrapped = decorate(raw) as typeof raw;
@@ -1016,6 +1236,170 @@ describe("createInstanceDecorator", () => {
         methodName: "query",
       });
       await pool.end();
+    });
+  });
+
+  describe("when a class instance holds a function of its own", () => {
+    /**
+     * Shaped like mssql's `Transaction`: `begin` adds `this.abort` to the
+     * pooled connection, and `abort` - an arrow function, so its `this` is
+     * the raw instance - takes itself off again.
+     */
+    class Transaction {
+      connection: EventEmitter | null = null;
+
+      constructor(private readonly pooled: EventEmitter) {}
+
+      readonly abort = () => {
+        this.connection!.removeListener("rollbackTransaction", this.abort);
+        this.connection = null;
+      };
+
+      begin() {
+        this.connection = this.pooled;
+        this.connection.on("rollbackTransaction", this.abort);
+      }
+    }
+
+    it("hands an arrow-function field out untouched", () => {
+      const raw = new Transaction(new EventEmitter());
+      const transaction = decorate(raw) as Transaction;
+
+      expect(withTrace(() => transaction.abort)).toBe(raw.abort);
+      expect(transaction.abort).toBe(raw.abort);
+    });
+
+    it("lets a listener added in a traced call take itself off", () => {
+      const connection = new EventEmitter();
+      const first = decorate(new Transaction(connection)) as Transaction;
+      const second = decorate(new Transaction(connection)) as Transaction;
+
+      withTrace(() => first.begin());
+      connection.emit("rollbackTransaction");
+      expect(connection.listenerCount("rollbackTransaction")).toBe(0);
+
+      // A wrapper left behind ran again here, for a transaction that holds
+      // no connection any more, and threw inside the emit.
+      withTrace(() => second.begin());
+      expect(() => connection.emit("rollbackTransaction")).not.toThrow();
+      expect(connection.listenerCount("rollbackTransaction")).toBe(0);
+    });
+
+    it("lets a traced call remove a listener the constructor bound and added", () => {
+      // amqp-connection-manager's `ChannelWrapper` does this with
+      // `_onConnect` and `_onDisconnect`.
+      class ChannelWrapper {
+        private readonly onConnect: () => void;
+
+        constructor(private readonly manager: EventEmitter) {
+          this.onConnect = this.setUp.bind(this);
+          manager.on("connect", this.onConnect);
+        }
+
+        setUp() {}
+
+        close() {
+          this.manager.removeListener("connect", this.onConnect);
+        }
+      }
+      const manager = new EventEmitter();
+      const channel = decorate(new ChannelWrapper(manager)) as ChannelWrapper;
+
+      withTrace(() => channel.close());
+
+      expect(manager.listenerCount("connect")).toBe(0);
+    });
+
+    it("still traces the methods of its class", () => {
+      const transaction = decorate(
+        new Transaction(new EventEmitter()),
+      ) as Transaction;
+
+      withTrace(() => transaction.begin());
+
+      expect(startedSteps).toEqual([
+        { className: "Transaction", methodName: "begin" },
+      ]);
+    });
+
+    it("still traces a handler its constructor bound", () => {
+      // A route handler bound in the constructor is read by Nest off the
+      // instance: unwrapped, a request it serves alone had no span, and a
+      // request with no span is dropped.
+      class OrdersController {
+        constructor() {
+          this.create = this.create.bind(this);
+        }
+
+        @common.Post()
+        create() {
+          return "created";
+        }
+      }
+      const controller = decorate(new OrdersController()) as OrdersController;
+
+      expect(withTrace(() => controller.create())).toEqual("created");
+      expect(startedSteps).toEqual([
+        { className: "OrdersController", methodName: "create" },
+      ]);
+    });
+
+    it("still traces a method the instance holds under another name", () => {
+      // The function is the prototype's, and one wrapper stands in for it
+      // under either name.
+      class ReportService {
+        readonly build: () => string;
+
+        constructor() {
+          // oxlint-disable-next-line typescript/unbound-method -- an alias, called on the instance
+          this.build = this.render;
+        }
+
+        render() {
+          return "report";
+        }
+      }
+      const service = decorate(new ReportService()) as ReportService;
+
+      withTrace(() => service.build());
+      withTrace(() => service.render());
+
+      expect(startedSteps).toEqual([
+        { className: "ReportService", methodName: "build" },
+        { className: "ReportService", methodName: "build" },
+      ]);
+    });
+
+    it("keeps wrapping one where methods run against the raw instance", () => {
+      // Such a class never reads its functions through the proxy, and a
+      // plain function it holds is handed the raw instance by the wrapper.
+      class Vault {
+        #secret = "s3cret";
+        readonly reveal: () => string;
+
+        constructor() {
+          this.reveal = function (this: Vault) {
+            return this.#secret;
+          };
+        }
+      }
+      const vault = decorate(new Vault()) as Vault;
+
+      expect(vault.reveal()).toEqual("s3cret");
+      expect(withTrace(() => vault.reveal())).toEqual("s3cret");
+      expect(startedSteps).toEqual([
+        { className: "Vault", methodName: "reveal" },
+      ]);
+    });
+
+    it("still traces the functions an object literal holds", () => {
+      const raw = { greet: (name: string) => `hello ${name}` };
+      const provider = decorate(raw) as typeof raw;
+
+      expect(withTrace(() => provider.greet("you"))).toEqual("hello you");
+      expect(startedSteps).toEqual([
+        { className: "Object", methodName: "greet" },
+      ]);
     });
   });
 
@@ -1223,6 +1607,50 @@ describe("createInstanceDecorator", () => {
       ]);
     });
 
+    it("takes a subclass named after the pipe it extends for the application's", async () => {
+      // `import { ValidationPipe as NestValidationPipe }` and a subclass of
+      // the old name: it inherits the marker method, so it was taken for
+      // Nest's own and its `toValidate` handed out unwrapped - to run on the
+      // proxy, and throw on the private field it reads.
+      class ValidationPipeOfTheApp extends ValidationPipe {
+        readonly #exempt = new Set(["query"]);
+
+        protected override toValidate(metadata: { type: string }) {
+          return (
+            !this.#exempt.has(metadata.type) &&
+            super.toValidate(metadata as never)
+          );
+        }
+      }
+      Object.defineProperty(ValidationPipeOfTheApp, "name", {
+        value: "ValidationPipe",
+      });
+      const pipe = decorate(
+        new ValidationPipeOfTheApp({
+          validatorPackage: { validate: () => [] },
+          transformerPackage: {
+            plainToInstance: (_type: unknown, value: unknown) => value,
+            classToPlain: (value: unknown) => value,
+          } as never,
+        }),
+      ) as ValidationPipe;
+
+      await expect(
+        withTrace(() =>
+          pipe.transform({ total: 1 }, {
+            type: "body",
+            metatype: CreateOrderDto,
+          } as never),
+        ),
+      ).resolves.toMatchObject({ total: 1 });
+      // What it overrides is its own, and traced; what it inherits from
+      // Nest's is not.
+      expect(steps()).toEqual([
+        "ValidationPipe.toValidate",
+        "ValidationPipe.validate",
+      ]);
+    });
+
     it("traces everything on a pipe an application wrote, whatever its name", () => {
       // The pipe Nest's documentation has readers write, by the same name.
       class WrittenByHand {
@@ -1393,6 +1821,208 @@ describe("createInstanceDecorator", () => {
     });
   });
 
+  describe("when decorating @nestjs/throttler's guard and store", () => {
+    const steps = () =>
+      startedSteps.map((step) => `${step.className}.${step.methodName}`);
+
+    class ReportsController {}
+    function list() {
+      return [];
+    }
+
+    /** An HTTP request through `ReportsController.list`, and its response. */
+    const httpContext = () => {
+      const headers: Record<string, unknown> = {};
+      const res = {
+        header: (name: string, value: unknown) => {
+          headers[name] = value;
+        },
+      };
+      const req = { ip: "203.0.113.7", headers: { "user-agent": "probe" } };
+      const context = {
+        getHandler: () => list,
+        getClass: () => ReportsController,
+        switchToHttp: () => ({ getRequest: () => req, getResponse: () => res }),
+      } as unknown as ExecutionContext;
+      return { context, headers };
+    };
+
+    const stores: ThrottlerStorageService[] = [];
+    afterEach(() => {
+      stores.splice(0).forEach((store) => store.onApplicationShutdown());
+    });
+
+    /**
+     * What `ThrottlerModule.forRoot` provides: two named throttlers, the
+     * in-memory store and the guard, each decorated as the injector would,
+     * initialised at bootstrap and so outside any trace.
+     */
+    const throttled = async <G extends ThrottlerGuard>(
+      Guard: new (
+        ...args: ConstructorParameters<typeof ThrottlerGuard>
+      ) => G = ThrottlerGuard as never,
+      Store: new () => ThrottlerStorageService = ThrottlerStorageService,
+      limit = 10,
+    ) => {
+      const raw = new Store();
+      stores.push(raw);
+      const store = decorate(raw) as ThrottlerStorageService;
+      const guard = decorate(
+        new Guard(
+          [
+            { name: "short", ttl: 1_000, limit },
+            { name: "long", ttl: 60_000, limit: 100 },
+          ],
+          store,
+          new Reflector(),
+        ),
+      ) as G;
+      await guard.onModuleInit();
+      return guard;
+    };
+
+    it("traces only `canActivate` on the guard, and nothing on the store", async () => {
+      const guard = await throttled();
+      const { context, headers } = httpContext();
+
+      await expect(withTrace(() => guard.canActivate(context))).resolves.toBe(
+        true,
+      );
+      expect(steps()).toEqual(["ThrottlerGuard.canActivate"]);
+      // Its work still done, for both throttlers.
+      expect(headers).toMatchObject({
+        "X-RateLimit-Limit-short": 10,
+        "X-RateLimit-Remaining-short": 9,
+        "X-RateLimit-Limit-long": 100,
+        "X-RateLimit-Remaining-long": 99,
+      });
+    });
+
+    it("still refuses a request over the limit", async () => {
+      const guard = await throttled(undefined, undefined, 1);
+      await guard.canActivate(httpContext().context);
+      const { context, headers } = httpContext();
+
+      await expect(
+        withTrace(() => guard.canActivate(context)),
+      ).rejects.toBeInstanceOf(ThrottlerException);
+      expect(steps()).toEqual(["ThrottlerGuard.canActivate"]);
+      expect(headers["Retry-After-short"]).toEqual(expect.any(Number));
+    });
+
+    it("traces what a subclass overrides, and not what it inherits", async () => {
+      // The GraphQL guard of the throttler's documentation, and then some.
+      class GqlThrottlerGuard extends ThrottlerGuard {
+        protected override getRequestResponse(context: ExecutionContext) {
+          return super.getRequestResponse(context);
+        }
+
+        protected override async shouldSkip() {
+          return false;
+        }
+
+        protected override async handleRequest(
+          props: Parameters<ThrottlerGuard["handleRequest"]>[0],
+        ) {
+          return super.handleRequest(props);
+        }
+      }
+      const guard = await throttled(GqlThrottlerGuard);
+
+      await withTrace(() => guard.canActivate(httpContext().context));
+      expect(steps()).toEqual([
+        "GqlThrottlerGuard.canActivate",
+        "GqlThrottlerGuard.shouldSkip",
+        "GqlThrottlerGuard.handleRequest",
+        "GqlThrottlerGuard.getRequestResponse",
+        "GqlThrottlerGuard.handleRequest",
+        "GqlThrottlerGuard.getRequestResponse",
+      ]);
+    });
+
+    it("traces what a subclass named after the guard overrides", async () => {
+      class AppThrottlerGuard extends ThrottlerGuard {
+        protected override async getTracker(req: Record<string, any>) {
+          return `user-${req.ip}`;
+        }
+
+        protected override async throwThrottlingException(): Promise<void> {
+          throw new Error("slow down");
+        }
+      }
+      Object.defineProperty(AppThrottlerGuard, "name", {
+        value: "ThrottlerGuard",
+      });
+      const guard = await throttled(AppThrottlerGuard, undefined, 1);
+      await guard.canActivate(httpContext().context);
+
+      await expect(
+        withTrace(() => guard.canActivate(httpContext().context)),
+      ).rejects.toThrow("slow down");
+      expect(steps()).toEqual([
+        "ThrottlerGuard.canActivate",
+        "ThrottlerGuard.getTracker",
+        "ThrottlerGuard.throwThrottlingException",
+      ]);
+    });
+
+    it("traces what a store's subclass overrides", async () => {
+      class CountingStore extends ThrottlerStorageService {
+        override async increment(
+          ...args: Parameters<ThrottlerStorageService["increment"]>
+        ) {
+          return super.increment(...args);
+        }
+      }
+      const guard = await throttled(undefined, CountingStore);
+
+      await withTrace(() => guard.canActivate(httpContext().context));
+      expect(steps()).toEqual([
+        "ThrottlerGuard.canActivate",
+        "CountingStore.increment",
+        "CountingStore.increment",
+      ]);
+    });
+
+    it("traces everything on an application's own guard and store, whatever their names", async () => {
+      class OwnGuard {
+        constructor(private readonly store: OwnStore) {}
+
+        async canActivate() {
+          return this.handleRequest();
+        }
+
+        async handleRequest() {
+          return (await this.store.increment("k")).totalHits < 10;
+        }
+      }
+      class OwnStore {
+        async increment(key: string) {
+          return { totalHits: this.hits(key) };
+        }
+
+        hits(_key: string) {
+          return 1;
+        }
+      }
+      Object.defineProperty(OwnGuard, "name", { value: "ThrottlerGuard" });
+      Object.defineProperty(OwnStore, "name", {
+        value: "ThrottlerStorageService",
+      });
+      const guard = decorate(
+        new OwnGuard(decorate(new OwnStore()) as OwnStore),
+      ) as OwnGuard;
+
+      await withTrace(() => guard.canActivate());
+      expect(steps()).toEqual([
+        "ThrottlerGuard.canActivate",
+        "ThrottlerGuard.handleRequest",
+        "ThrottlerStorageService.increment",
+        "ThrottlerStorageService.hits",
+      ]);
+    });
+  });
+
   describe("when decorating a class with native private members", () => {
     class SecretService {
       #prefix = "secret";
@@ -1448,6 +2078,225 @@ describe("createInstanceDecorator", () => {
       expect(result).toEqual("[secret:a]");
     });
 
+    it("detects private members on a class that mixins were copied onto", () => {
+      // The TypeScript handbook's `applyMixins` copies every own property of
+      // the mixins' prototypes, `constructor` included, so the class's
+      // prototype names the last mixin - whose source has no `#` in it.
+      class Auditable {
+        audit() {
+          return "audited";
+        }
+      }
+      class Account {
+        #balances = new Map([["a", 100]]);
+
+        balance(id: string) {
+          return this.#balances.get(id);
+        }
+      }
+      for (const name of Object.getOwnPropertyNames(Auditable.prototype)) {
+        Object.defineProperty(
+          Account.prototype,
+          name,
+          Object.getOwnPropertyDescriptor(Auditable.prototype, name)!,
+        );
+      }
+      const account = decorate(new Account()) as Account & Auditable;
+
+      expect(withTrace(() => account.balance("a"))).toEqual(100);
+      expect(withTrace(() => account.audit())).toEqual("audited");
+    });
+
+    describe("compiled for a target below ES2022", () => {
+      // What tsc, Babel, SWC and esbuild leave of `#owners`: the field moves
+      // into a `WeakMap` keyed by the instance, and a helper checks its
+      // receiver against it - the same brand check, with no `#` left.
+      const brandCheckedGet = (
+        receiver: object,
+        state: WeakMap<object, Map<string, string>>,
+      ) => {
+        if (!state.has(receiver)) {
+          throw new TypeError(
+            "Cannot read private member from an object whose class did not declare it",
+          );
+        }
+        return state.get(receiver)!;
+      };
+      const __classPrivateFieldGet = brandCheckedGet;
+      const _class_private_field_get = brandCheckedGet;
+      const __privateGet = brandCheckedGet;
+
+      it.each([
+        [
+          "tsc",
+          () => {
+            const owners = new WeakMap<object, Map<string, string>>();
+            return class ApiKeyStore {
+              constructor() {
+                owners.set(this, new Map([["k1", "alice"]]));
+              }
+
+              owner(key: string) {
+                return __classPrivateFieldGet(this, owners).get(key);
+              }
+            };
+          },
+        ],
+        [
+          "SWC",
+          () => {
+            const owners = new WeakMap<object, Map<string, string>>();
+            return class ApiKeyStore {
+              constructor() {
+                owners.set(this, new Map([["k1", "alice"]]));
+              }
+
+              owner(key: string) {
+                return _class_private_field_get(this, owners).get(key);
+              }
+            };
+          },
+        ],
+        [
+          "esbuild",
+          () => {
+            const owners = new WeakMap<object, Map<string, string>>();
+            return class ApiKeyStore {
+              constructor() {
+                owners.set(this, new Map([["k1", "alice"]]));
+              }
+
+              owner(key: string) {
+                return __privateGet(this, owners).get(key);
+              }
+            };
+          },
+        ],
+      ])("runs a traced method that reads one, as %s writes it", (_, make) => {
+        const ApiKeyStore = make();
+        const store = decorate(new ApiKeyStore()) as InstanceType<
+          typeof ApiKeyStore
+        >;
+
+        expect(withTrace(() => store.owner("k1"))).toEqual("alice");
+        expect(startedSteps).toEqual([
+          { className: "ApiKeyStore", methodName: "owner" },
+        ]);
+      });
+
+      it("keeps nested spans for a class compiled in loose mode", () => {
+        // Loose mode keeps the member on the instance under a unique string
+        // key, which reads through the proxy like any other.
+        const _classPrivateFieldLooseBase = (receiver: object) => receiver;
+        const ownersKey = "__private_0_owners";
+        class ApiKeyStore {
+          constructor() {
+            Object.defineProperty(this, ownersKey, {
+              value: new Map([["k1", "alice"]]),
+            });
+          }
+
+          owner(key: string) {
+            return this.lookup(key);
+          }
+
+          lookup(key: string) {
+            return (
+              _classPrivateFieldLooseBase(this) as unknown as Record<
+                string,
+                Map<string, string>
+              >
+            )[ownersKey].get(key);
+          }
+        }
+        const store = decorate(new ApiKeyStore()) as ApiKeyStore;
+
+        expect(withTrace(() => store.owner("k1"))).toEqual("alice");
+        expect(startedSteps).toEqual([
+          { className: "ApiKeyStore", methodName: "owner" },
+          { className: "ApiKeyStore", methodName: "lookup" },
+        ]);
+      });
+    });
+
+    it("assigns through a setter that writes a private field", () => {
+      // Without a `set` trap the setter ran with the proxy as `this`.
+      class Thermostat {
+        #target = 20;
+
+        set target(value: number) {
+          this.#target = value;
+        }
+
+        get target() {
+          return this.#target;
+        }
+
+        read() {
+          return this.#target;
+        }
+      }
+      const thermostat = decorate(new Thermostat()) as Thermostat;
+
+      thermostat.target = 22;
+      withTrace(() => {
+        thermostat.target = 23;
+      });
+
+      expect(thermostat.target).toEqual(23);
+      expect(withTrace(() => thermostat.read())).toEqual(23);
+    });
+
+    describe("from node:crypto", () => {
+      // Node recognises its key and certificate objects by a brand of their
+      // own (`#slots in key`) wherever one is handed in as an argument, and
+      // no proxy carries it: an injected key failed every `createHmac`,
+      // `sign` and `jsonwebtoken` call it was given to.
+      const CERTIFICATE = [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBhDCCASugAwIBAgIUYhOyPNcnQmLKi4iYy1m4Knpwx4EwCgYIKoZIzj0EAwIw",
+        "FzEVMBMGA1UEAwwMb2JzZXJ2ZS10ZXN0MCAXDTI2MTExOTA4NDUxNloYDzIxMjYx",
+        "MDI2MDg0NTE2WjAXMRUwEwYDVQQDDAxvYnNlcnZlLXRlc3QwWTATBgcqhkjOPQIB",
+        "BggqhkjOPQMBBwNCAARN0Ci49a6tU2t8UNNykkSXX+PpY+imc+uPy3xz24VfexWx",
+        "y81VbFhLj+Hggekpa5XvH+rwpIvtCLb3lP74xvhvo1MwUTAdBgNVHQ4EFgQUZZzK",
+        "1LBE5rKSdC3SloD9Dh/6Si8wHwYDVR0jBBgwFoAUZZzK1LBE5rKSdC3SloD9Dh/6",
+        "Si8wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiAc7c4WTAQj8eFf",
+        "MWcbjYUltrLHEgdzeJP65UMbUdqdKwIgIQFjzDWXWe9b62Q9umbVUkVM7bK55r3a",
+        "RNvtH3y/7Lw=",
+        "-----END CERTIFICATE-----",
+      ].join("\n");
+
+      it("hands a KeyObject back untouched", () => {
+        const raw = createSecretKey(Buffer.from("secret"));
+        const key = decorate(raw) as typeof raw;
+
+        expect(key).toBe(raw);
+        expect(
+          withTrace(() => createHmac("sha256", key).update("a").digest("hex")),
+        ).toHaveLength(64);
+      });
+
+      it("hands a CryptoKey back untouched", async () => {
+        const raw = await subtle.importKey(
+          "raw",
+          Buffer.from("secret"),
+          { name: "HMAC", hash: "SHA-256" },
+          false,
+          ["sign"],
+        );
+
+        expect(decorate(raw)).toBe(raw);
+      });
+
+      it("hands an X509Certificate back untouched", () => {
+        const raw = new X509Certificate(CERTIFICATE);
+        const certificate = decorate(raw) as X509Certificate;
+
+        expect(certificate).toBe(raw);
+        expect(raw.checkIssued(certificate)).toBe(true);
+      });
+    });
+
     it("still records spans for methods on private-member classes", () => {
       const service = decorate(new SecretService()) as SecretService;
 
@@ -1488,6 +2337,45 @@ describe("createInstanceDecorator", () => {
       ).toEqual([true, 0, true]);
     });
 
+    it("returns a bare Intl formatter untouched", () => {
+      // `format` is an accessor that reads `[[InitializedNumberFormat]]` off
+      // its receiver, and `formatToParts` a method that does: through the
+      // proxy both threw "called on incompatible receiver".
+      const money = new Intl.NumberFormat("en-US", {
+        style: "currency",
+        currency: "USD",
+      });
+      const dates = new Intl.DateTimeFormat("en-US", { timeZone: "UTC" });
+
+      expect(decorate(money)).toBe(money);
+      expect(decorate(dates)).toBe(dates);
+      expect(startedSteps).toEqual([]);
+    });
+
+    it("invokes the natives an Intl subclass inherits without throwing", () => {
+      class Prices extends Intl.NumberFormat {
+        constructor() {
+          super("en-US", { style: "currency", currency: "USD" });
+        }
+
+        price(cents: number) {
+          return this.format(cents / 100);
+        }
+      }
+      const prices = decorate(new Prices()) as Prices;
+
+      expect(prices.format(12.5)).toEqual("$12.50");
+      expect(withTrace(() => prices.price(1250))).toEqual("$12.50");
+      expect(withTrace(() => prices.formatToParts(1)[0])).toEqual({
+        type: "currency",
+        value: "$",
+      });
+      expect(startedSteps).toEqual([
+        { className: "Prices", methodName: "price" },
+        { className: "Prices", methodName: "formatToParts" },
+      ]);
+    });
+
     it("invokes native methods inherited by a subclass without throwing", () => {
       class TenantCache extends Map<string, string> {
         lookup(id: string) {
@@ -1517,6 +2405,86 @@ describe("createInstanceDecorator", () => {
       // point is traced, nested self-calls are the documented trade-off.
       expect(startedSteps).toEqual([
         { className: "TenantCache", methodName: "lookup" },
+      ]);
+    });
+  });
+
+  describe("when decorating a Node stream", () => {
+    it("completes an async iteration started inside a trace", async () => {
+      // Whatever feeds a stream holds the stream itself and emits on it, and
+      // Node's async iterator tells its "readable" listener from its own
+      // caller by comparing `this` with the stream it was made on. Made on
+      // the proxy, it never woke up: `for await` over an injected request
+      // body hung.
+      const body = new PassThrough();
+      const stream = decorate(body) as PassThrough;
+
+      const read = withTrace(async () => {
+        let text = "";
+        for await (const chunk of stream) {
+          text += String(chunk);
+        }
+        return text;
+      });
+      body.write("a");
+      body.end("b");
+
+      await expect(read).resolves.toEqual("ab");
+    });
+
+    it("ends the iteration with the error the stream is destroyed with", async () => {
+      // A client closing its socket mid-upload. The same iterator threw
+      // "callback is not a function" from the stream's own "error" event
+      // instead - outside any call, so it ended the process.
+      const body = new PassThrough();
+      const stream = decorate(body) as PassThrough;
+
+      const read = withTrace(async () => {
+        for await (const chunk of stream) {
+          void chunk;
+        }
+      });
+      body.write("a");
+      await new Promise((resolve) => setImmediate(resolve));
+      body.destroy(new Error("aborted"));
+
+      await expect(read).rejects.toThrow("aborted");
+    });
+
+    it("treats a copy of the stream classes the same", () => {
+      // `readable-stream` 4 extends nothing of Node's; the state it keeps
+      // gives it away.
+      class Readable2 extends EventEmitter {
+        readonly _readableState = { flowing: null };
+
+        receiver() {
+          return this;
+        }
+      }
+      const raw = new Readable2();
+      const stream = decorate(raw) as Readable2;
+
+      expect(withTrace(() => stream.receiver())).toBe(raw);
+    });
+
+    it("still records spans for user methods on a stream subclass", async () => {
+      class Upload extends PassThrough {
+        async size() {
+          let size = 0;
+          for await (const chunk of this) {
+            size += (chunk as Buffer).length;
+          }
+          return size;
+        }
+      }
+      const upload = decorate(new Upload()) as Upload;
+      upload.end("abc");
+
+      await expect(withTrace(() => upload.size())).resolves.toEqual(3);
+      // Like private-member classes, calls run against the raw instance -
+      // only the entry point is traced.
+      expect(startedSteps).toEqual([
+        { className: "Upload", methodName: "size" },
       ]);
     });
   });
@@ -1625,6 +2593,75 @@ describe("createInstanceDecorator", () => {
         { className: "Object", methodName: "greet" },
       ]);
       expect(endedSteps).toEqual([{ spanId: "Object#greet" }]);
+    });
+
+    it("hands plain data back untouched", () => {
+      // The structured clone algorithm refuses any proxy, whatever its
+      // target: `structuredClone`, `postMessage` and `workerData` threw
+      // "could not be cloned" on an injected options object.
+      const options = { format: "csv", columns: ["id", "total"] };
+      const columns = ["id", "total"];
+      const record = Object.assign(Object.create(null) as object, {
+        format: "csv",
+      });
+
+      expect(decorate(options)).toBe(options);
+      expect(decorate(columns)).toBe(columns);
+      expect(decorate(record)).toBe(record);
+      expect(structuredClone(decorate(options))).toEqual(options);
+    });
+
+    it("still traces a proxy provider that reads as data", () => {
+      // nestjs-cls hands out a proxy that reads as `{}` until a request
+      // resolves it; what it then forwards to is the provider.
+      const service = { greet: (name: string) => `hello ${name}` };
+      const resolved = new Proxy({} as typeof service, {
+        get: (_target, prop) => Reflect.get(service, prop),
+      });
+
+      const decorated = decorate(resolved) as typeof service;
+
+      expect(decorated).not.toBe(resolved);
+      expect(withTrace(() => decorated.greet("you"))).toEqual("hello you");
+      expect(startedSteps).toEqual([
+        { className: "Object", methodName: "greet" },
+      ]);
+    });
+
+    it("hands a frozen object back untouched", () => {
+      // A proxy has to answer a read of a read-only, non-configurable data
+      // property with the target's own value - a wrapper in its place threw
+      // "'get' on proxy: property 'stringify' is a read-only and
+      // non-configurable data property" - and every member of a frozen
+      // object is one (bson's `EJSON`, a bundled module's exports).
+      const raw = Object.freeze({
+        stringify: (value: unknown) => JSON.stringify(value),
+      });
+
+      const decorated = decorate(raw) as typeof raw;
+
+      expect(decorated).toBe(raw);
+      expect(withTrace(() => decorated.stringify({ a: 1 }))).toEqual('{"a":1}');
+    });
+
+    it("hands out a read-only, non-configurable member as it is", () => {
+      class Audit {
+        record(entry: string) {
+          return `recorded ${entry}`;
+        }
+      }
+      const raw = new Audit();
+      const format = (entry: string) => `[${entry}]`;
+      Object.defineProperty(raw, "format", { value: format });
+      const audit = decorate(raw) as Audit & { format: typeof format };
+
+      expect(withTrace(() => audit.format("a"))).toEqual("[a]");
+      expect(audit.format).toBe(format);
+      // The class's own methods still get their spans.
+      expect(withTrace(() => audit.record("a"))).toEqual("recorded a");
+      expect(startedSteps).toEqual([
+        { className: "Audit", methodName: "record" },
+      ]);
     });
 
     it("uses the Object label when `constructor` is not a function", () => {

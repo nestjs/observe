@@ -165,6 +165,21 @@ describe("parseLogLine", () => {
       expect(parsed.message).not.toContain("Trace ID");
     });
 
+    it("hands back the ending it cut the trace id from", () => {
+      // It may be the message's own, and whoever redacts the message has to
+      // see it whole.
+      const parsed = parseLogLine(
+        "[Nest] 1  - 07/29/2026, 10:42:18 AM     LOG [Ctx] done   Trace ID: abc-123",
+      );
+
+      expect(parsed.message + parsed.traceIdSuffix).toBe(
+        "done   Trace ID: abc-123",
+      );
+      expect(parseLogLine("[Nest] 1  - x  LOG done").traceIdSuffix).toBe(
+        undefined,
+      );
+    });
+
     it.each([
       ["no space after the marker", "done Trace ID:abc-123", "done"],
       ["nothing before the marker", "Trace ID: abc-123", ""],
@@ -307,6 +322,22 @@ describe("parseLogLine", () => {
       expect(stripAnsi("array[0] and cost[USD]")).toBe(
         "array[0] and cost[USD]",
       );
+    });
+
+    it("strips the cursor and erase moves a progress bar writes", () => {
+      expect(
+        stripAnsi("\x1b[2K\x1b[1G\x1b[38;2;255;0;0m50%\x1b[0m\x1b[H\x1b[2J"),
+      ).toBe("50%");
+    });
+
+    it("takes no letter of the text after a sequence that is not one", () => {
+      // The escape can come from a client, in front of the application's own
+      // `Password=`: eating its `P` left a name no rule calls a credential.
+      expect(stripAnsi("User Id=acme\x1b[;Password=x")).toBe(
+        "User Id=acme\x1b[;Password=x",
+      );
+      expect(stripAnsi("id=\x1b[1;Password=x")).toBe("id=\x1b[1;Password=x");
+      expect(stripAnsi("\x1b[Token: abc")).toBe("\x1b[Token: abc");
     });
   });
 });
