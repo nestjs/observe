@@ -952,6 +952,22 @@ export interface RunJobOptions {
    * mints its own.
    */
   traceId?: string;
+  /**
+   * When the message was enqueued, as read off the queue that delivered it.
+   * Reported with the run's queue wait, measured to the moment `runJob` is
+   * called. A value a `Date` cannot hold is ignored.
+   */
+  enqueuedAt?: Date | number;
+  /**
+   * Attempts already made when this run started - 0 on the first. A value
+   * that is not a whole number of 0 or more is ignored.
+   */
+  attemptsMade?: number;
+  /**
+   * Attempts the queue allows the message in all. A value that is not a whole
+   * number of 1 or more is ignored.
+   */
+  maxAttempts?: number;
 }
 
 /** What a `skipSpans` function is told about the operation that finished. */

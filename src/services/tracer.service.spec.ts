@@ -251,6 +251,80 @@ describe("TracerService", () => {
       expect(snapshot.traceId).toMatch(/^[A-Za-z0-9._:-]{1,128}$/);
     });
 
+    describe("given queue metadata", () => {
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it("reports when the run was enqueued, how long it waited and its attempts", async () => {
+        vi.useFakeTimers({ now: Date.parse("2026-12-04T10:00:05.000Z") });
+
+        await tracer.runJob(
+          {
+            ...job,
+            enqueuedAt: new Date("2026-12-04T10:00:00.000Z"),
+            attemptsMade: 2,
+            maxAttempts: 3,
+          },
+          () => null,
+        );
+        vi.useRealTimers();
+
+        expect(await nextJobSnapshot()).toMatchObject({
+          enqueuedAt: "2026-12-04T10:00:00.000Z",
+          waitDuration: 5000,
+          attemptsMade: 2,
+          maxAttempts: 3,
+        });
+      });
+
+      it("takes enqueuedAt in epoch milliseconds, and never reports a negative wait", async () => {
+        const enqueuedAt = Date.now() + 60_000;
+
+        await tracer.runJob({ ...job, enqueuedAt }, () => null);
+
+        expect(await nextJobSnapshot()).toMatchObject({
+          enqueuedAt: new Date(enqueuedAt).toISOString(),
+          waitDuration: 0,
+        });
+      });
+
+      it.each([
+        ["an invalid date", new Date("not a date"), -1, 0],
+        ["a non-finite timestamp", Number.NaN, 1.5, Number.POSITIVE_INFINITY],
+        ["a string", "2026-12-04" as never, "1" as never, "3" as never],
+      ])(
+        "leaves out what does not fit - %s - and still runs",
+        async (_, enqueuedAt, attemptsMade, maxAttempts) => {
+          await expect(
+            tracer.runJob(
+              { ...job, enqueuedAt, attemptsMade, maxAttempts },
+              () => "ran",
+            ),
+          ).resolves.toBe("ran");
+
+          const snapshot = await nextJobSnapshot();
+          expect(snapshot.status).toBe("completed");
+          expect(snapshot).not.toHaveProperty("enqueuedAt");
+          expect(snapshot).not.toHaveProperty("waitDuration");
+          expect(snapshot).not.toHaveProperty("attemptsMade");
+          expect(snapshot).not.toHaveProperty("maxAttempts");
+        },
+      );
+
+      it("reports a first attempt as 0 attempts made", async () => {
+        await tracer.runJob(
+          { ...job, attemptsMade: 0, maxAttempts: 1 },
+          () => null,
+        );
+
+        expect(await nextJobSnapshot()).toMatchObject({
+          attemptsMade: 0,
+          maxAttempts: 1,
+        });
+      });
+    });
+
     it("re-throws the callback's error unchanged and reports the run failed", async () => {
       const failure = new Error("consumer boom");
 

@@ -29,13 +29,21 @@ class OrdersConsumer {
     private readonly tracer: TracerService,
   ) {}
 
-  handle(message: { key: string; traceId?: string }) {
+  handle(message: {
+    key: string;
+    traceId?: string;
+    timestamp?: number;
+    retries?: number;
+  }) {
     return this.tracer.runJob(
       {
         queueName: "kafka",
         name: "orders.created",
         id: message.key,
         traceId: message.traceId,
+        enqueuedAt: message.timestamp,
+        attemptsMade: message.retries,
+        maxAttempts: message.retries === undefined ? undefined : 5,
       },
       () => this.ledger.reconcile(),
     );
@@ -131,9 +139,15 @@ describe("ObserveModule: TracerService.runJob", () => {
 
   it("reports concurrent runs sharing an inherited trace id as one job each", async () => {
     const runs = 200;
+    const timestamp = Date.now() - 1000;
     await Promise.all(
       Array.from({ length: runs }, (_, i) =>
-        consumer.handle({ key: `offset-${i}`, traceId: "producer-trace" }),
+        consumer.handle({
+          key: `offset-${i}`,
+          traceId: "producer-trace",
+          timestamp,
+          retries: i % 5,
+        }),
       ),
     );
 
@@ -145,6 +159,13 @@ describe("ObserveModule: TracerService.runJob", () => {
     expect(new Set(collected.items.map((item) => item.id)).size).toBe(runs);
     for (const snapshot of collected.items) {
       expect(snapshot.traceId).toBe("producer-trace");
+      expect(snapshot).toMatchObject({
+        enqueuedAt: new Date(timestamp).toISOString(),
+        waitDuration: expect.any(Number),
+        attemptsMade: expect.any(Number),
+        maxAttempts: 5,
+      });
+      expect(snapshot.waitDuration).toBeGreaterThanOrEqual(1000);
       // Each run's spans stay in its own tree, however the runs interleave.
       expect(snapshot.traces).toHaveLength(1);
       expect(snapshot.traces[0].children).toEqual([

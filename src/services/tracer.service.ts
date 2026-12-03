@@ -5,10 +5,14 @@ import { Gauge, GaugeKind, Summary } from "../custom-metrics/index.js";
 import { Counter } from "../custom-metrics/counter.js";
 import { admitsFinite } from "../custom-metrics/finite-value.util.js";
 import {
+  JobSnapshot,
   ObserveModuleOptionsWithDefaults,
   RunJobOptions,
 } from "../interfaces/index.js";
-import { JobTraceRunner } from "../protocols/job-trace-runner.js";
+import {
+  JobTraceRunner,
+  readJobTimes,
+} from "../protocols/job-trace-runner.js";
 import { TraceSpanDelegate } from "../trace-span.delegate.js";
 import { Path, PathValue } from "../types/path-value.type.js";
 import {
@@ -46,6 +50,30 @@ function describeUnusableName(value: unknown): string {
     : typeof value === "string"
       ? "a blank string"
       : `a value of type ${typeof value}`;
+}
+
+/**
+ * What a caller told `runJob` of the queue a run came off, as the queue agents
+ * read it off a job. Typed, but often read off a message, which nothing checks
+ * at runtime: a value that does not fit is left out rather than failing a run
+ * over its telemetry. The queue wait is measured to now, as the run starts.
+ */
+function readRunJobMetadata(job: RunJobOptions): Partial<JobSnapshot> {
+  const { enqueuedAt } = job;
+  const metadata = readJobTimes({
+    timestamp: enqueuedAt instanceof Date ? enqueuedAt.getTime() : enqueuedAt,
+  });
+  if (isCount(job.attemptsMade, 0)) {
+    metadata.attemptsMade = job.attemptsMade;
+  }
+  if (isCount(job.maxAttempts, 1)) {
+    metadata.maxAttempts = job.maxAttempts;
+  }
+  return metadata;
+}
+
+function isCount(value: unknown, min: number): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= min;
 }
 
 /**
@@ -139,7 +167,7 @@ export class TracerService<
    * bounded names, not per-run values. Both are trimmed and cut to 255
    * characters, and a blank or non-string one runs the callback untraced.
    * Inside a recorded operation, it opens a child span there instead, as
-   * `createSpan` does.
+   * `createSpan` does, and the queue metadata it is given is not reported.
    */
   async runJob<T>(
     job: RunJobOptions,
@@ -170,6 +198,7 @@ export class TracerService<
     // runner would read its trace id as an outer operation and record nothing.
     // Its trace id is still inherited, so the run correlates with it.
     const traceId = job.traceId ?? this.currentTraceId();
+    const metadata = readRunJobMetadata(job);
     return await this.als.exit(() =>
       this.runner.run(
         {
@@ -181,7 +210,7 @@ export class TracerService<
               ? job.id
               : uuidv7(),
           opts: { [JOB_TRACE_OPTION_KEY]: traceId },
-          metadata: {},
+          metadata,
         },
         () => {
           const registryKey = this.als.getStore()?.get(TRACE_REGISTRY_KEY);

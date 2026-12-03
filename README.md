@@ -643,6 +643,24 @@ options - `ignore`, `tags`, `setAttributes` - see these runs like any other job,
 with `queueName` and `name` as given. Called inside an operation that is being
 recorded, `runJob()` opens a child span there instead of a job of its own.
 
+To see queue wait and retries for these runs as you do for BullMQ and Bull
+jobs, pass what the queue tells you about the message. `enqueuedAt` (a `Date`
+or epoch milliseconds) reports when it was enqueued and how long it waited
+until `runJob()` was called; `attemptsMade` (0 on the first try) and
+`maxAttempts` report where the run stands among its retries. A value that does
+not fit is left out, and the run is still recorded:
+
+```ts
+this.tracerService.runJob(
+  {
+    queueName: "kafka",
+    name: topic,
+    enqueuedAt: Number(message.timestamp),
+  },
+  () => this.orders.handle(JSON.parse(message.value!.toString())),
+);
+```
+
 Every other run is a job snapshot of its own, and counts as an event like any
 queue job or cron firing - including one called inside a request that is not
 recorded, because it was sampled out or matched `http.ignore`, or whose trace
