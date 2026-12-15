@@ -154,13 +154,23 @@ function parseStructured(line: string): ParsedLogLine | null {
   }
 
   const record = parsed as Record<string, unknown>;
+  const level = toLogLevel(record.level);
+  // Nest's JSON logger writes whatever it was given as the message, so
+  // `logger.error({ orderId })` arrives with an object there. On a record that
+  // names a level, that is read as its JSON text rather than the line falling
+  // to the text path, which kept neither its level nor its context.
+  const message =
+    typeof record.message === "string"
+      ? record.message
+      : record.message !== undefined && level !== undefined
+        ? JSON.stringify(record.message)
+        : undefined;
   // A JSON line with no message is some other program's output that happens to
   // be JSON - not a log we can model, so let the text path have it.
-  if (typeof record.message !== "string") {
+  if (message === undefined) {
     return null;
   }
 
-  const level = toLogLevel(record.level);
   const attributes = Object.fromEntries(
     Object.entries(record).filter(
       // A level the collector does not model - pino's numeric ones, a logger's
@@ -174,7 +184,7 @@ function parseStructured(line: string): ParsedLogLine | null {
     level,
     context: typeof record.context === "string" ? record.context : undefined,
     traceId: typeof record.traceId === "string" ? record.traceId : undefined,
-    message: record.message,
+    message,
     attributes: Object.keys(attributes).length > 0 ? attributes : undefined,
     format: "json",
   };
