@@ -348,6 +348,27 @@ describe("SseUsageReader", () => {
     });
   });
 
+  it("reads the usage Cohere's v2 stream puts in its message-end delta", () => {
+    const reader = new SseUsageReader();
+    feed(
+      reader,
+      [
+        `event: message-start`,
+        `data: {"id":"c-1","type":"message-start","delta":{"message":{"role":"assistant","content":[]}}}`,
+        ``,
+        `event: content-delta`,
+        `data: {"type":"content-delta","index":0,"delta":{"message":{"content":{"text":"Hi"}}}}`,
+        ``,
+        `event: message-end`,
+        `data: {"type":"message-end","delta":{"finish_reason":"COMPLETE","usage":{"billed_units":{"input_tokens":5,"output_tokens":7},"tokens":{"input_tokens":71,"output_tokens":7}}}}`,
+        ``,
+        `data: [DONE]`,
+        ``,
+      ].join("\n"),
+    );
+    expect(reader.finish()).toEqual({ inputTokens: 5, outputTokens: 7 });
+  });
+
   it("skips an oversized line without losing the events around it", () => {
     const reader = new SseUsageReader();
     feed(

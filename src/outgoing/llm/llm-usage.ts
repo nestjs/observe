@@ -119,6 +119,9 @@ export function usageFromDocument(document: unknown): LlmUsage {
       source.usageMetadata ??
       document.usage ??
       document.usageMetadata ??
+      // Cohere's v2 stream ends with a `message-end` event whose usage is
+      // inside its delta.
+      (isObject(document.delta) ? document.delta.usage : undefined) ??
       (isObject(document.meta) ? document.meta.billed_units : undefined),
   );
   const model = modelOf(source) ?? modelOf(document);
