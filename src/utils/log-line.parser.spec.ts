@@ -43,6 +43,42 @@ describe("parseLogLine", () => {
       expect(parsed.attributes).not.toHaveProperty("level");
     });
 
+    it("keeps the level of a record whose message is an object", () => {
+      // What Nest's JSON logger writes for `logger.error({ ... })`.
+      const parsed = parseLogLine(
+        JSON.stringify({
+          level: "error",
+          pid: 1,
+          timestamp: 1,
+          message: { orderId: "o-1", reason: "card declined" },
+          context: "OrdersService",
+          traceId: "trace-1",
+        }),
+      );
+
+      expect(parsed).toMatchObject({
+        level: "error",
+        context: "OrdersService",
+        traceId: "trace-1",
+        message: '{"orderId":"o-1","reason":"card declined"}',
+        format: "json",
+      });
+      expect(parsed.attributes).toBeUndefined();
+    });
+
+    it("leaves a record whose message is too deep to stringify to the text path", () => {
+      const depth = 20_000;
+      const line = `{"level":"error","message":${'{"a":'.repeat(depth)}1${"}".repeat(depth)}}`;
+
+      expect(parseLogLine(line)).toEqual({ message: line, format: "plain" });
+    });
+
+    it("does not read a non-string message without a level as a log record", () => {
+      const line = JSON.stringify({ message: { id: 1 } });
+
+      expect(parseLogLine(line)).toEqual({ message: line, format: "plain" });
+    });
+
     it("does not treat arbitrary JSON as a log record", () => {
       const line = JSON.stringify([1, 2, 3]);
 
