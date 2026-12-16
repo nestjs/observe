@@ -163,7 +163,7 @@ function parseStructured(line: string): ParsedLogLine | null {
     typeof record.message === "string"
       ? record.message
       : record.message !== undefined && level !== undefined
-        ? JSON.stringify(record.message)
+        ? stringifyMessage(record.message)
         : undefined;
   // A JSON line with no message is some other program's output that happens to
   // be JSON - not a log we can model, so let the text path have it.
@@ -236,6 +236,16 @@ function splitTraceIdSuffix(rest: string): {
     return { message: rest };
   }
   return { message: rest.slice(0, markerIndex).trimEnd(), traceId: value[1] };
+}
+
+// `JSON.stringify` gives up on a message nested deeper than `JSON.parse`
+// accepts; such a line is left to the text path.
+function stringifyMessage(message: unknown): string | undefined {
+  try {
+    return JSON.stringify(message);
+  } catch {
+    return undefined;
+  }
 }
 
 function toLogLevel(value: unknown): LogLevel | undefined {

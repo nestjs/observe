@@ -66,6 +66,13 @@ describe("parseLogLine", () => {
       expect(parsed.attributes).toBeUndefined();
     });
 
+    it("leaves a record whose message is too deep to stringify to the text path", () => {
+      const depth = 20_000;
+      const line = `{"level":"error","message":${'{"a":'.repeat(depth)}1${"}".repeat(depth)}}`;
+
+      expect(parseLogLine(line)).toEqual({ message: line, format: "plain" });
+    });
+
     it("does not read a non-string message without a level as a log record", () => {
       const line = JSON.stringify({ message: { id: 1 } });
 
