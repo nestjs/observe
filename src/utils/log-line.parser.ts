@@ -63,6 +63,7 @@ const ANSI_PATTERN = /\x1B\[(?:\d{1,3}(?:;\d{1,3})*)?[GHJKm]/g;
 /**
  * Nest's default ConsoleLogger line:
  *   [Nest] 1234  - 07/29/2026, 10:42:18 AM     LOG [AppController] message
+ * `Nest` is the logger's default `prefix`, and an application can set its own.
  * The context bracket is optional - `logger.log()` without a context omits it.
  * The level is right-aligned in seven columns, so `VERBOSE` follows the
  * timestamp after a single space and every other level after several.
@@ -77,7 +78,7 @@ const ANSI_PATTERN = /\x1B\[(?:\d{1,3}(?:;\d{1,3})*)?[GHJKm]/g;
  * precedes the level, and nothing after the level can fail.
  */
 const NEST_TEXT_PATTERN =
-  /^\[Nest\]\s+\d+\s+-\s+\S.*?\s(FATAL|ERROR|WARN|LOG|DEBUG|VERBOSE)\s+(\[([^\]]+)\]\s*)?([\s\S]*)$/;
+  /^\[[^\]]*\]\s+\d+\s+-\s+\S.*?\s(FATAL|ERROR|WARN|LOG|DEBUG|VERBOSE)\s+(\[([^\]]+)\]\s*)?([\s\S]*)$/;
 
 /**
  * Marker LoggerPatcherService puts before the trace id it appends when a trace
