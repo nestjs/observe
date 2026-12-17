@@ -179,6 +179,20 @@ describe("parseLogLine", () => {
       });
     });
 
+    it("reads a line of a logger with a prefix of its own", () => {
+      // `new ConsoleLogger({ prefix: "Orders API" })`
+      const parsed = parseLogLine(
+        "[Orders API] 1234  - 07/29/2026, 10:42:18 AM   ERROR [PaymentsService] card declined",
+      );
+
+      expect(parsed).toMatchObject({
+        level: "error",
+        context: "PaymentsService",
+        message: "card declined",
+        format: "nest",
+      });
+    });
+
     it("keeps a multi-line message intact", () => {
       const parsed = parseLogLine(
         "[Nest] 1  - 07/29/2026, 10:42:18 AM     ERROR [Ctx] failed\n  at foo\n  at bar",
