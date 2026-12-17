@@ -43,45 +43,89 @@ export function normalizeUsage(usage: unknown): LlmUsage {
   if (!isObject(usage)) {
     return {};
   }
-  // Cohere v2 nests its counts.
-  const billed = isObject(usage.billed_units) ? usage.billed_units : undefined;
-  const anthropicCacheRead = count(usage.cache_read_input_tokens);
-  const anthropicCacheWrite = count(usage.cache_creation_input_tokens);
-  const bedrockInput = count(usage.inputTokens);
-  const bedrockCacheRead = count(usage.cacheReadInputTokens);
-  const openAiInput = count(usage.prompt_tokens);
-  const input =
-    openAiInput ??
-    count(usage.promptTokenCount) ??
-    (bedrockInput !== undefined
-      ? sum(bedrockInput, bedrockCacheRead, count(usage.cacheWriteInputTokens))
-      : undefined) ??
-    (count(usage.input_tokens) !== undefined ||
-    anthropicCacheRead !== undefined ||
-    anthropicCacheWrite !== undefined
-      ? sum(count(usage.input_tokens), anthropicCacheRead, anthropicCacheWrite)
-      : count(billed?.input_tokens));
-  const output =
-    count(usage.completion_tokens) ??
-    count(usage.output_tokens) ??
-    count(usage.outputTokens) ??
-    sum(count(usage.candidatesTokenCount), count(usage.thoughtsTokenCount)) ??
-    count(billed?.output_tokens);
-  const details =
-    (isObject(usage.prompt_tokens_details) && usage.prompt_tokens_details) ||
-    (isObject(usage.input_tokens_details) && usage.input_tokens_details) ||
-    undefined;
-  const cached =
-    count(details?.cached_tokens) ??
-    anthropicCacheRead ??
-    count(usage.cachedContentTokenCount) ??
-    count(usage.prompt_cache_hit_tokens) ??
-    bedrockCacheRead;
+  const input = inputTokens(usage);
+  const output = outputTokens(usage);
+  const cached = cachedInputTokens(usage);
   return {
     ...(input !== undefined ? { inputTokens: input } : {}),
     ...(output !== undefined ? { outputTokens: output } : {}),
     ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
   };
+}
+
+function inputTokens(usage: Json): number | undefined {
+  return (
+    count(usage.prompt_tokens) ??
+    count(usage.promptTokenCount) ??
+    bedrockInputTokens(usage) ??
+    anthropicInputTokens(usage) ??
+    count(cohereBilledUnits(usage)?.input_tokens)
+  );
+}
+
+function outputTokens(usage: Json): number | undefined {
+  return (
+    count(usage.completion_tokens) ??
+    count(usage.output_tokens) ??
+    count(usage.outputTokens) ??
+    sum(count(usage.candidatesTokenCount), count(usage.thoughtsTokenCount)) ??
+    count(cohereBilledUnits(usage)?.output_tokens)
+  );
+}
+
+function cachedInputTokens(usage: Json): number | undefined {
+  return (
+    count(openAiTokenDetails(usage)?.cached_tokens) ??
+    count(usage.cache_read_input_tokens) ??
+    count(usage.cachedContentTokenCount) ??
+    count(usage.prompt_cache_hit_tokens) ??
+    count(usage.cacheReadInputTokens)
+  );
+}
+
+/**
+ * Bedrock Converse's `inputTokens`, plus the cache reads and writes it
+ * leaves out.
+ */
+function bedrockInputTokens(usage: Json): number | undefined {
+  const input = count(usage.inputTokens);
+  return input !== undefined
+    ? sum(
+        input,
+        count(usage.cacheReadInputTokens),
+        count(usage.cacheWriteInputTokens),
+      )
+    : undefined;
+}
+
+/**
+ * `input_tokens` (Anthropic, OpenAI Responses), plus the cache reads and
+ * writes Anthropic reports beside it.
+ */
+function anthropicInputTokens(usage: Json): number | undefined {
+  return sum(
+    count(usage.input_tokens),
+    count(usage.cache_read_input_tokens),
+    count(usage.cache_creation_input_tokens),
+  );
+}
+
+/** Cohere v2 nests its counts. */
+function cohereBilledUnits(usage: Json): Json | undefined {
+  return isObject(usage.billed_units) ? usage.billed_units : undefined;
+}
+
+/**
+ * OpenAI's token details: `prompt_tokens_details` in Chat Completions,
+ * `input_tokens_details` in Responses.
+ */
+function openAiTokenDetails(usage: Json): Json | undefined {
+  if (isObject(usage.prompt_tokens_details)) {
+    return usage.prompt_tokens_details;
+  }
+  return isObject(usage.input_tokens_details)
+    ? usage.input_tokens_details
+    : undefined;
 }
 
 /** Later readings win, field by field - a stream reports in pieces. */
