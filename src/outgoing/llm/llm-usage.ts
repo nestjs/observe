@@ -35,9 +35,9 @@ const sum = (...values: Array<number | undefined>): number | undefined =>
  * cached input.
  *
  * Input means every input token. OpenAI already counts cached tokens inside
- * `prompt_tokens`; Anthropic reports cache reads and writes beside
- * `input_tokens`, so they are added in - otherwise its cached calls would
- * look nearly free of input.
+ * `prompt_tokens`; Anthropic and Bedrock's Converse API report cache reads
+ * and writes beside the input, so they are added in - otherwise their cached
+ * calls would look nearly free of input.
  */
 export function normalizeUsage(usage: unknown): LlmUsage {
   if (!isObject(usage)) {
@@ -47,11 +47,15 @@ export function normalizeUsage(usage: unknown): LlmUsage {
   const billed = isObject(usage.billed_units) ? usage.billed_units : undefined;
   const anthropicCacheRead = count(usage.cache_read_input_tokens);
   const anthropicCacheWrite = count(usage.cache_creation_input_tokens);
+  const bedrockInput = count(usage.inputTokens);
+  const bedrockCacheRead = count(usage.cacheReadInputTokens);
   const openAiInput = count(usage.prompt_tokens);
   const input =
     openAiInput ??
     count(usage.promptTokenCount) ??
-    count(usage.inputTokens) ??
+    (bedrockInput !== undefined
+      ? sum(bedrockInput, bedrockCacheRead, count(usage.cacheWriteInputTokens))
+      : undefined) ??
     (count(usage.input_tokens) !== undefined ||
     anthropicCacheRead !== undefined ||
     anthropicCacheWrite !== undefined
@@ -72,7 +76,7 @@ export function normalizeUsage(usage: unknown): LlmUsage {
     anthropicCacheRead ??
     count(usage.cachedContentTokenCount) ??
     count(usage.prompt_cache_hit_tokens) ??
-    count(usage.cacheReadInputTokens);
+    bedrockCacheRead;
   return {
     ...(input !== undefined ? { inputTokens: input } : {}),
     ...(output !== undefined ? { outputTokens: output } : {}),

@@ -135,6 +135,29 @@ describe("normalizeUsage", () => {
     ).toEqual({ inputTokens: 105, outputTokens: 7, cachedInputTokens: 90 });
   });
 
+  it("adds Bedrock's cache reads and writes to its input", () => {
+    expect(
+      normalizeUsage({
+        inputTokens: 4,
+        outputTokens: 230,
+        totalTokens: 3534,
+        cacheReadInputTokens: 3300,
+        cacheWriteInputTokens: 0,
+      }),
+    ).toEqual({
+      inputTokens: 3304,
+      outputTokens: 230,
+      cachedInputTokens: 3300,
+    });
+    expect(
+      normalizeUsage({
+        inputTokens: 12,
+        outputTokens: 8,
+        cacheWriteInputTokens: 2048,
+      }),
+    ).toEqual({ inputTokens: 2060, outputTokens: 8 });
+  });
+
   it("reads Gemini, the Responses API, Bedrock and Cohere spellings", () => {
     expect(
       normalizeUsage({
