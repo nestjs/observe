@@ -38,7 +38,7 @@ describe("NodeRuntimeMetricsService", () => {
       service.onModuleInit();
     });
 
-    it("reports memory in megabytes with a percentage of the host", () => {
+    it("reports memory in megabytes with a percentage of their ceiling", () => {
       const metrics = service.collectNodeRuntimeMetrics();
 
       // Bytes would make every dashboard axis unreadable; the conversion is the
@@ -50,6 +50,23 @@ describe("NodeRuntimeMetricsService", () => {
       );
       expect(metrics.memory.percentageUsed).toBeGreaterThan(0);
       expect(metrics.memory.percentageUsed).toBeLessThan(100);
+    });
+
+    it("reports memory against the container's limit, not the host's", async () => {
+      await service.onApplicationShutdown();
+      const { rss } = process.memoryUsage();
+      const limit = vi
+        .spyOn(process, "constrainedMemory")
+        .mockReturnValue(rss * 2);
+      service = build();
+      service.onModuleInit();
+      limit.mockRestore();
+
+      const { percentageUsed } = service.collectNodeRuntimeMetrics().memory;
+
+      // The process itself moves a little between the two readings.
+      expect(percentageUsed).toBeGreaterThan(35);
+      expect(percentageUsed).toBeLessThan(75);
     });
 
     it("reports CPU as the work done since the previous sample", () => {
