@@ -3,7 +3,9 @@ import {
   modelFromRequestBody,
   modelFromUrlPath,
 } from "./llm-providers.js";
+import { eventStreamMessage } from "../../testing/event-stream.js";
 import {
+  EventStreamUsageReader,
   JsonUsageReader,
   normalizeUsage,
   SseUsageReader,
@@ -443,5 +445,61 @@ describe("usageFromDocument", () => {
         usage: { input_tokens: 7, output_tokens: 3 },
       }),
     ).toEqual({ model: "claude-opus-4-1", inputTokens: 7, outputTokens: 3 });
+  });
+});
+
+describe("EventStreamUsageReader", () => {
+  const converseStream = () =>
+    Buffer.concat([
+      eventStreamMessage("messageStart", { role: "assistant" }),
+      eventStreamMessage("contentBlockDelta", {
+        contentBlockIndex: 0,
+        delta: { text: "Hello" },
+      }),
+      eventStreamMessage("messageStop", { stopReason: "end_turn" }),
+      eventStreamMessage("metadata", {
+        usage: {
+          inputTokens: 12,
+          outputTokens: 3,
+          totalTokens: 15,
+          cacheReadInputTokens: 100,
+          cacheWriteInputTokens: 20,
+        },
+        metrics: { latencyMs: 250 },
+      }),
+    ]);
+
+  it("reads Bedrock's metadata event, however the messages are cut", () => {
+    for (const size of [1, 5, 64, 100_000]) {
+      const reader = new EventStreamUsageReader(() => 42);
+      const stream = converseStream();
+      for (let offset = 0; offset < stream.byteLength; offset += size) {
+        reader.push(stream.subarray(offset, offset + size));
+      }
+      expect(reader.finish()).toEqual({
+        inputTokens: 132,
+        outputTokens: 3,
+        cachedInputTokens: 100,
+      });
+      expect(reader.firstEventAt).toBe(42);
+    }
+  });
+
+  it("lets an oversized message pass unread and reads what follows", () => {
+    const reader = new EventStreamUsageReader();
+    const stream = Buffer.concat([
+      eventStreamMessage("contentBlockDelta", {
+        delta: { text: "usage ".repeat(200_000) },
+      }),
+      converseStream(),
+    ]);
+    for (let offset = 0; offset < stream.byteLength; offset += 4096) {
+      reader.push(stream.subarray(offset, offset + 4096));
+    }
+    expect(reader.finish()).toEqual({
+      inputTokens: 132,
+      outputTokens: 3,
+      cachedInputTokens: 100,
+    });
   });
 });

@@ -3,6 +3,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { createObserveModule } from "../../observe.module.js";
 import { OperationTraceRegistry } from "../../services/operation-trace.registry.js";
+import { eventStreamMessage } from "../../testing/event-stream.js";
 import { testObserveOptions } from "../../testing/observe-harness.js";
 import { OutgoingObserveAgentService } from "../outgoing-observe-agent.service.js";
 import {
@@ -91,6 +92,51 @@ describe("a model reply read through the agent", () => {
         "rejected: This operation was aborted",
       );
       expect(released).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
+  });
+
+  it("reads the usage of a Bedrock ConverseStream reply", async () => {
+    const reply = Buffer.concat([
+      eventStreamMessage("messageStart", { role: "assistant" }),
+      eventStreamMessage("contentBlockDelta", {
+        contentBlockIndex: 0,
+        delta: { text: "Hi" },
+      }),
+      eventStreamMessage("messageStop", { stopReason: "end_turn" }),
+      eventStreamMessage("metadata", {
+        usage: {
+          inputTokens: 12,
+          outputTokens: 3,
+          totalTokens: 15,
+          cacheReadInputTokens: 100,
+        },
+        metrics: { latencyMs: 250 },
+      }),
+    ]);
+    const { tags, stop } = answerWith(
+      () =>
+        new Response(reply, {
+          headers: { "content-type": "application/vnd.amazon.eventstream" },
+        }),
+    );
+    try {
+      const response = await globalThis.fetch(
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-sonnet-4-v1%3A0/converse-stream",
+        { method: "POST", body: "{}" },
+      );
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(reply);
+      expect(tags).toEqual([
+        expect.objectContaining({
+          "llm.provider": "bedrock",
+          "llm.model": "anthropic.claude-sonnet-4-v1:0",
+          "llm.input_tokens": 112,
+          "llm.output_tokens": 3,
+          "llm.cached_input_tokens": 100,
+          "llm.stream": true,
+        }),
+      ]);
     } finally {
       stop();
     }
