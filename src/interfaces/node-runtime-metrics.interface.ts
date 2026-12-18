@@ -10,6 +10,11 @@ export interface NodeRuntimeMetrics {
     heapUsed: number;
     external: number;
     arrayBuffers?: number;
+    /**
+     * How close the process is to running out of memory: the resident set
+     * against the container's limit (the host's memory without one), or the
+     * heap against V8's limit, whichever is nearer.
+     */
     percentageUsed: number;
   };
   gc: {

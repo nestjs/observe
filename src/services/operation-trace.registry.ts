@@ -1472,6 +1472,12 @@ export class OperationTraceRegistry {
 
   async pluckSnapshot(
     traceId: string,
+    /**
+     * Whether to give spans still open a moment to end. False for a request
+     * its caller left: the handler is expected to be running still, and the
+     * wait would let callers decide how many such traces the process holds.
+     */
+    { waitForOpenSpans = true }: { waitForOpenSpans?: boolean } = {},
   ): Promise<RequestSnapshot | JobSnapshot | undefined> {
     const snapshot = this.traceSnapshots.get(traceId);
     if (snapshot) {
@@ -1486,7 +1492,12 @@ export class OperationTraceRegistry {
       // throws on the warning below was enough.
       try {
         // Ensure snapshot is complete by checking refsCounter vs refsMarkedAsComplete
-        if (snapshot.refsCounter > snapshot.refsMarkedAsComplete) {
+        if (
+          !waitForOpenSpans &&
+          snapshot.refsCounter > snapshot.refsMarkedAsComplete
+        ) {
+          this.leaveOutUnfinishedSpans(snapshot);
+        } else if (snapshot.refsCounter > snapshot.refsMarkedAsComplete) {
           this.awaitingCompletion += 1;
           try {
             await new Promise((resolve) =>
