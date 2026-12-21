@@ -348,6 +348,98 @@ export class SseUsageReader {
   }
 }
 
+/** Largest event-stream message examined. Bedrock's usage event is a few hundred bytes. */
+const MAX_EVENT_MESSAGE = 1024 * 1024;
+
+/**
+ * Reads an AWS event stream - Bedrock's ConverseStream reply - as it passes
+ * through, one message at a time.
+ *
+ * Each message is a 12-byte prelude (its total length, its headers' length,
+ * a checksum), the headers, a JSON payload and a closing checksum. Only
+ * payloads that mention `usage` are parsed: Bedrock reports it once, in the
+ * closing `metadata` event, beside the input as in its Converse reply.
+ */
+export class EventStreamUsageReader {
+  private readonly decoder = new TextDecoder();
+  private pending = new Bytes(MAX_EVENT_MESSAGE);
+  /** Bytes of an oversized message still to let pass unread. */
+  private skip = 0;
+  private usage: LlmUsage = {};
+  /** When the first event arrived, for time to first token. */
+  firstEventAt: number | undefined;
+
+  constructor(private readonly now: () => number = () => performance.now()) {}
+
+  push(chunk: Uint8Array): void {
+    if (this.skip >= chunk.byteLength) {
+      this.skip -= chunk.byteLength;
+      return;
+    }
+    this.pending.append(chunk.subarray(this.skip));
+    this.skip = 0;
+    const view = this.pending.view();
+    let offset = 0;
+    while (view.byteLength - offset >= 4) {
+      const total = new DataView(
+        view.buffer,
+        view.byteOffset + offset,
+      ).getUint32(0);
+      if (total < 16) {
+        // Not an event stream after all: nothing more of it is read.
+        this.skip = Infinity;
+        offset = view.byteLength;
+        break;
+      }
+      const available = view.byteLength - offset;
+      if (total > MAX_EVENT_MESSAGE && available < total) {
+        this.skip = total - available;
+        offset = view.byteLength;
+        break;
+      }
+      if (available < total) {
+        break;
+      }
+      if (total <= MAX_EVENT_MESSAGE) {
+        this.message(view.subarray(offset, offset + total));
+      }
+      offset += total;
+    }
+    if (offset > 0) {
+      const rest = view.slice(offset);
+      this.pending.clear();
+      this.pending.append(rest);
+    }
+  }
+
+  finish(): LlmUsage {
+    this.pending.clear();
+    return this.usage;
+  }
+
+  private message(message: Uint8Array): void {
+    this.firstEventAt ??= this.now();
+    const headersLength = new DataView(
+      message.buffer,
+      message.byteOffset,
+    ).getUint32(4);
+    const payload = this.decoder.decode(
+      message.subarray(12 + headersLength, message.byteLength - 4),
+    );
+    if (!payload.includes("sage")) {
+      return;
+    }
+    try {
+      this.usage = mergeUsage(
+        this.usage,
+        usageFromDocument(JSON.parse(payload)),
+      );
+    } catch {
+      /* not JSON, or not ours to read */
+    }
+  }
+}
+
 /**
  * Bytes copied in as they arrive, into one buffer that doubles as it fills -
  * up to `expected`, past it only as far as is needed.

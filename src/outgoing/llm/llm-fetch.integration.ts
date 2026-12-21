@@ -10,6 +10,7 @@ import {
   modelFromUrlPath,
 } from "./llm-providers.js";
 import {
+  EventStreamUsageReader,
   JsonUsageReader,
   LlmUsage,
   mergeUsage,
@@ -219,12 +220,17 @@ async function observeCall(
   }
 
   const contentType = response.headers.get("content-type") ?? "";
-  const stream = contentType.includes("text/event-stream");
-  const reader = stream
-    ? new SseUsageReader()
-    : contentType.includes("json")
-      ? new JsonUsageReader()
-      : undefined;
+  const eventStream = contentType.includes(
+    "application/vnd.amazon.eventstream",
+  );
+  const stream = eventStream || contentType.includes("text/event-stream");
+  const reader = eventStream
+    ? new EventStreamUsageReader()
+    : stream
+      ? new SseUsageReader()
+      : contentType.includes("json")
+        ? new JsonUsageReader()
+        : undefined;
   // No span was opened for it (an outer entry point covers the call), or
   // there is nothing to read: the response goes back untouched.
   if (!holder.span || !reader || !response.body) {
@@ -249,7 +255,7 @@ async function observeCall(
     tag(
       usage,
       stream,
-      reader instanceof SseUsageReader ? reader.firstEventAt : undefined,
+      reader instanceof JsonUsageReader ? undefined : reader.firstEventAt,
     );
   };
 
