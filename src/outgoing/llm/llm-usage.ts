@@ -405,9 +405,11 @@ export class EventStreamUsageReader {
       }
       offset += total;
     }
-    const rest = view.slice(offset);
-    this.pending.clear();
-    this.pending.append(rest);
+    if (offset > 0) {
+      const rest = view.slice(offset);
+      this.pending.clear();
+      this.pending.append(rest);
+    }
   }
 
   finish(): LlmUsage {
