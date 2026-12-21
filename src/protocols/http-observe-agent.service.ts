@@ -98,6 +98,14 @@ export function shareHttpAdapterHooks(
   }
 }
 
+/**
+ * Reported for a request whose connection closed before any answer was sent.
+ * No such status exists in HTTP; 499 is what nginx logs for the same thing,
+ * and what people searching for it will know. A 4xx, so it stays out of the
+ * server error rate.
+ */
+const CLOSED_BEFORE_ANSWER_STATUS_CODE = 499;
+
 @Injectable()
 export class HttpObserveAgentService<Store extends Record<string, unknown>>
   implements OnModuleInit, OnModuleDestroy
@@ -282,7 +290,7 @@ export class HttpObserveAgentService<Store extends Record<string, unknown>>
       this.registryKeys.set(request, registryKey);
       // Ended when the response closes, recorded or not, answered or
       // aborted: see `liveTraceId`.
-      this.watchResponseClose(res, openOperation(store), registryKey);
+      this.watchResponseClose(req, res, openOperation(store), registryKey);
 
       // With OpenTelemetry interop on, read whatever produced the trace id: a
       // `traceIdGenerator` of the application's own decides what Observe
@@ -373,49 +381,55 @@ export class HttpObserveAgentService<Store extends Record<string, unknown>>
       return;
     }
     deferTraceCompletion(
-      async () => {
-        const userId = getUserIdSafely(
-          this.options.http?.getUserId,
-          [req],
-          this.options.http,
-          this.logger,
-          "http",
-        );
-        this.operationTraceRegistry.endTrace(registryKey, {
-          statusCode: res.statusCode,
-          userId,
-        });
-
-        const snapshot =
-          await this.operationTraceRegistry.pluckSnapshot(registryKey);
-        if (!snapshot) {
-          return;
-        }
-        if (shouldCaptureRequest(snapshot, this.options.http?.capture)) {
-          const captured = captureRequest(
-            req,
-            this.options.http?.capture,
-            this.operationTraceRegistry.getRedactor(),
-            this.queryParamsObfuscateRegex,
-          );
-          if (captured) {
-            (snapshot as RequestSnapshot).request = captured;
-          }
-        }
-        this.observeAgentSharedBuffer.insertRequestSnapshot(
-          snapshot as RequestSnapshot,
-        );
-      },
+      () => this.reportRequest(registryKey, req, res.statusCode),
       this.logger,
       "http",
       () => this.operationTraceRegistry.hasOpenSpans(registryKey),
     );
   }
 
+  private async reportRequest(
+    registryKey: string,
+    req: unknown,
+    statusCode: number,
+    options?: { waitForOpenSpans?: boolean },
+  ): Promise<void> {
+    const userId = getUserIdSafely(
+      this.options.http?.getUserId,
+      [req],
+      this.options.http,
+      this.logger,
+      "http",
+    );
+    this.operationTraceRegistry.endTrace(registryKey, { statusCode, userId });
+
+    const snapshot = await this.operationTraceRegistry.pluckSnapshot(
+      registryKey,
+      options,
+    );
+    if (!snapshot) {
+      return;
+    }
+    if (shouldCaptureRequest(snapshot, this.options.http?.capture)) {
+      const captured = captureRequest(
+        req,
+        this.options.http?.capture,
+        this.operationTraceRegistry.getRedactor(),
+        this.queryParamsObfuscateRegex,
+      );
+      if (captured) {
+        (snapshot as RequestSnapshot).request = captured;
+      }
+    }
+    this.observeAgentSharedBuffer.insertRequestSnapshot(
+      snapshot as RequestSnapshot,
+    );
+  }
+
   /**
    * Ends the request's operation when its response closes - answered or
-   * aborted, recorded or not - and frees the trace when the client went away
-   * before the response finished.
+   * aborted, recorded or not - and takes the trace out of the registry when
+   * the connection closed before the response finished.
    *
    * The adapter's response hook rides `res.on("finish")`, and an aborted
    * request never emits it - the socket emits `close` instead. Without this,
@@ -432,12 +446,21 @@ export class HttpObserveAgentService<Store extends Record<string, unknown>>
    * has either plucked it or is about to. A response that does not say is
    * left alone too.
    *
-   * Dropped at once, not after a grace period: an abandoned trace is never
-   * reported, and the registry already lets a handler that outlives its
-   * client end its spans on a trace that is gone. Held for 30 s, it was the
-   * client's to say how many such traces the process kept.
+   * A routed request that got no answer at all is reported on the way out,
+   * as `CLOSED_BEFORE_ANSWER_STATUS_CODE`. Dropped like the rest, the slowest
+   * requests were the likeliest to be missing, and a route whose every caller
+   * timed out looked like one without traffic. One whose headers were sent is
+   * still dropped: an event stream always ends this way, and a download cut
+   * short was answered. So is one that closed before it was routed, such as
+   * an upload given up halfway.
+   *
+   * Either way at once, not after a grace period: the registry already lets a
+   * handler that outlives its client end its spans on a trace that is gone.
+   * Held for 30 s, it was the client's to say how many such traces the
+   * process kept.
    */
   private watchResponseClose(
+    req: unknown,
     res: unknown,
     operation: OperationState,
     traceId: string,
@@ -447,6 +470,7 @@ export class HttpObserveAgentService<Store extends Record<string, unknown>>
       | {
           on?: (event: string, listener: () => void) => void;
           writableFinished?: boolean;
+          headersSent?: boolean;
         }
       | undefined;
     if (typeof response?.on !== "function") {
@@ -455,9 +479,31 @@ export class HttpObserveAgentService<Store extends Record<string, unknown>>
     response.on("close", () => {
       endOperation(operation);
       // A request that was never recorded has nothing registered to drop.
-      if (response.writableFinished === false) {
-        this.operationTraceRegistry.abandonTrace(traceId);
+      if (response.writableFinished !== false) {
+        return;
       }
+      if (
+        response.headersSent === false &&
+        this.operationTraceRegistry.hasOperationId(traceId)
+      ) {
+        // Started here rather than in the deferred completion: Fastify runs
+        // its response hook on an aborted request too, and that one would
+        // report the status nobody was sent.
+        const reported = this.reportRequest(
+          traceId,
+          req,
+          CLOSED_BEFORE_ANSWER_STATUS_CODE,
+          { waitForOpenSpans: false },
+        );
+        deferTraceCompletion(
+          () => reported,
+          this.logger,
+          "http",
+          () => false,
+        );
+        return;
+      }
+      this.operationTraceRegistry.abandonTrace(traceId);
     });
   }
 

@@ -5,7 +5,6 @@ import {
   OnApplicationShutdown,
   OnModuleInit,
 } from "@nestjs/common";
-import * as os from "node:os";
 import {
   constants,
   monitorEventLoopDelay,
@@ -17,6 +16,10 @@ import {
 import { NodeRuntimeMetrics } from "../interfaces/node-runtime-metrics.interface.js";
 import { ObserveModuleOptionsWithDefaults } from "../interfaces/observe-options.interface.js";
 import { OBSERVE_OPTIONS } from "../observe.constants.js";
+import {
+  memoryPercentageUsed,
+  readMemoryCeilings,
+} from "../utils/memory-usage.util.js";
 
 type GcBreakdown = NonNullable<NodeRuntimeMetrics["gc"]["breakdown"]>;
 
@@ -84,7 +87,7 @@ export class NodeRuntimeMetricsService
   private lastEventLoopUtilization: ReturnType<
     typeof performance.eventLoopUtilization
   > = performance.eventLoopUtilization();
-  private osTotalMemory: number = os.totalmem();
+  private memoryCeilings = readMemoryCeilings();
 
   constructor(
     @Inject(OBSERVE_OPTIONS)
@@ -101,7 +104,7 @@ export class NodeRuntimeMetricsService
     this.lastCpuUsage = process.cpuUsage();
     this.lastCpuUsageTimestamp = Date.now();
     this.lastEventLoopUtilization = performance.eventLoopUtilization();
-    this.osTotalMemory = os.totalmem();
+    this.memoryCeilings = readMemoryCeilings();
 
     this.monitorEventLoopDelay();
     this.observeGcPerformance();
@@ -230,7 +233,7 @@ export class NodeRuntimeMetricsService
         heapUsed: memoryUsage.heapUsed / 1024 / 1024, // Convert bytes to MB
         external: memoryUsage.external / 1024 / 1024, // Convert bytes to MB
         arrayBuffers: memoryUsage.arrayBuffers / 1024 / 1024, // Convert bytes to MB
-        percentageUsed: (memoryUsage.rss / this.osTotalMemory) * 100,
+        percentageUsed: memoryPercentageUsed(memoryUsage, this.memoryCeilings),
       },
       cpu: {
         user: diffCpuUsage.user / 1000, // Convert from µs to ms

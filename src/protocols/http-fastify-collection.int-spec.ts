@@ -246,7 +246,7 @@ describe("ObserveModule: HTTP collection (Fastify)", () => {
     expect(collected.items).toHaveLength(3);
   });
 
-  it("drops the trace of a request whose client hung up", async () => {
+  it("reports a request whose client hung up, and frees its trace", async () => {
     // Fastify hands the request hook its reply, which is no emitter: the
     // listener that frees an aborted request's trace was never attached, and
     // every such request stayed in the registry for the life of the process.
@@ -275,5 +275,12 @@ describe("ObserveModule: HTTP collection (Fastify)", () => {
     slowRequests.release();
 
     expect(traceIds()).toEqual(before);
+    const snapshot = await waitForSnapshot(
+      collected,
+      (item) => item.operationId === "/slow",
+    );
+    expect(snapshot.attributes?.statusCode).toBe(499);
+    // Fastify runs its response hook on an aborted request as well.
+    expect(collected.items).toHaveLength(1);
   });
 });
