@@ -199,6 +199,140 @@ describe("redactUrlQuery", () => {
   });
 });
 
+/**
+ * Addresses that carry their secret in the path, where no query rule looks.
+ * Every one here is made up, and shaped so that no secret scanner would take
+ * it for a real one.
+ */
+describe("redactUrlQuery, on webhook addresses", () => {
+  it.each([
+    [
+      "https://hooks.slack.com/services/T000/B000/made-up-secret",
+      "https://hooks.slack.com/services/[REDACTED]",
+    ],
+    [
+      "https://hooks.slack.com/workflows/T000/A000/123/made-up-secret",
+      "https://hooks.slack.com/workflows/[REDACTED]",
+    ],
+    [
+      "https://hooks.slack.com/triggers/T000/123/made-up-secret",
+      "https://hooks.slack.com/triggers/[REDACTED]",
+    ],
+    [
+      // The `response_url` of a slash command.
+      "https://hooks.slack.com/commands/T000/123/made-up-secret",
+      "https://hooks.slack.com/commands/[REDACTED]",
+    ],
+    [
+      "https://hooks.slack-gov.com/services/T000/B000/made-up-secret",
+      "https://hooks.slack-gov.com/services/[REDACTED]",
+    ],
+    [
+      "https://discord.com/api/webhooks/123/made-up_token",
+      "https://discord.com/api/webhooks/[REDACTED]",
+    ],
+    [
+      "https://canary.discord.com/api/v10/webhooks/123/made-up_token/messages/4",
+      "https://canary.discord.com/api/v10/webhooks/[REDACTED]",
+    ],
+    [
+      "https://discordapp.com/api/webhooks/123/made-up_token/slack",
+      "https://discordapp.com/api/webhooks/[REDACTED]",
+    ],
+    [
+      "https://contoso.webhook.office.com/webhookb2/a@b/IncomingWebhook/c/d",
+      "https://contoso.webhook.office.com/webhookb2/[REDACTED]",
+    ],
+    [
+      "https://api.telegram.org/bot123:made-up_token/sendMessage",
+      "https://api.telegram.org/bot[REDACTED]/sendMessage",
+    ],
+    [
+      "https://api.telegram.org/file/bot123:made-up_token/photos/1.jpg",
+      "https://api.telegram.org/file/bot[REDACTED]/photos/1.jpg",
+    ],
+  ])("masks the secret of %s", (url, masked) => {
+    expect(redactUrlQuery(url)).toEqual(masked);
+  });
+
+  it("masks the signature of a Teams workflow's address, as any other", () => {
+    expect(
+      redactUrlQuery(
+        "https://prod-01.westus.logic.azure.com/workflows/abc/triggers/manual/paths/invoke?api-version=2016-06-01&sig=made-up",
+      ),
+    ).toEqual(
+      "https://prod-01.westus.logic.azure.com/workflows/abc/triggers/manual/paths/invoke?api-version=2016-06-01&sig=%5BREDACTED%5D",
+    );
+  });
+
+  it("keeps the query and the fragment, held to the rules they always were", () => {
+    expect(
+      redactUrlQuery(
+        "https://discord.com/api/webhooks/123/made-up-token?wait=true&token=abc#x",
+      ),
+    ).toEqual(
+      "https://discord.com/api/webhooks/[REDACTED]?wait=true&token=%5BREDACTED%5D#x",
+    );
+  });
+
+  it("reads the host in capitals and beside a port", () => {
+    expect(
+      redactUrlQuery("https://HOOKS.SLACK.COM/services/T000/B000/made-up"),
+    ).toEqual("https://HOOKS.SLACK.COM/services/[REDACTED]");
+    expect(
+      redactUrlQuery("https://hooks.slack.com:443/services/T000/B000/made-up"),
+    ).toEqual("https://hooks.slack.com:443/services/[REDACTED]");
+  });
+
+  it("masks one carried as a parameter's value, encoded or not", () => {
+    const address = "https://hooks.slack.com/services/T000/B000/made-up-secret";
+    const masked = "https://hooks.slack.com/services/[REDACTED]";
+
+    expect(redactUrlQuery(`/settings?hook=${address}&page=2`)).toEqual(
+      `/settings?hook=${masked}&page=2`,
+    );
+    expect(
+      redactUrlQuery(`/settings?hook=${encodeURIComponent(address)}&page=2`),
+    ).toEqual(`/settings?hook=${encodeURIComponent(masked)}&page=2`);
+  });
+
+  it("masks one inside a JSON value, and leaves the JSON whole", () => {
+    const input = JSON.stringify({
+      channel: "https://hooks.slack.com/services/T000/B000/made-up-secret",
+      limit: 5,
+    });
+
+    const redacted = redactUrlQuery(`/trpc?input=${encodeURIComponent(input)}`);
+
+    expect(JSON.parse(decodeURIComponent(redacted.split("=")[1]))).toEqual({
+      channel: "https://hooks.slack.com/services/[REDACTED]",
+      limit: 5,
+    });
+  });
+
+  it.each([
+    // The same paths on another host, or on none: an application's own.
+    "https://example.com/services/T000/B000/orders",
+    "https://example.com/api/webhooks/123/deliveries",
+    "/services/T000/B000/orders",
+    "/api/webhooks/123/deliveries",
+    "/bot123:orders/sendMessage",
+    // Hosts that only look like one of these.
+    "https://hooks.slack.com.example.org/services/T000/B000/orders",
+    "https://my-hooks.slack.com/services/T000/B000/orders",
+    "https://notdiscord.com/api/webhooks/123/orders",
+    "https://api.telegram.org.example.org/bot123:orders/getMe",
+    // These hosts, on a path that holds no secret.
+    "https://hooks.slack.com/",
+    "https://hooks.slack.com/services/",
+    "https://slack.com/api/chat.postMessage",
+    "https://discord.com/api/v10/channels/123/messages",
+    "https://api.telegram.org/",
+  ])("leaves %s as it is", (url) => {
+    expect(redactUrlQuery(url)).toEqual(url);
+  });
+});
+
 describe("toGlobalRegExp", () => {
   it("adds the global flag to a copy", () => {
     const pattern = /tenant=\w+/i;

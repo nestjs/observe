@@ -419,6 +419,92 @@ describe("LogRedactor", () => {
     });
   });
 
+  // Made-up addresses, shaped so that no secret scanner would take one for
+  // real.
+  describe("webhook addresses", () => {
+    it.each([
+      [
+        "request to https://hooks.slack.com/services/T000/B000/made-up-secret failed, reason: connect ETIMEDOUT",
+        "request to https://hooks.slack.com/services/[REDACTED] failed, reason: connect ETIMEDOUT",
+      ],
+      [
+        "Response code 404 (Not Found): POST https://api.telegram.org/bot123:made-up_token/sendMessage",
+        "Response code 404 (Not Found): POST https://api.telegram.org/bot[REDACTED]/sendMessage",
+      ],
+      [
+        "could not post (https://discord.com/api/webhooks/123/made-up_token), retrying",
+        "could not post (https://discord.com/api/webhooks/[REDACTED]), retrying",
+      ],
+      [
+        '{"url":"https://hooks.slack.com/services/T000/B000/made-up-secret","ok":false}',
+        '{"url":"https://hooks.slack.com/services/[REDACTED]","ok":false}',
+      ],
+    ])("masks the secret in the path: %s", (line, masked) => {
+      expect(redactor.redactMessage(line)).toBe(masked);
+    });
+
+    it("masks every address in a line", () => {
+      expect(
+        redactor.redactMessage(
+          "https://hooks.slack.com/services/T1/B1/one,https://hooks.slack.com/services/T2/B2/two",
+        ),
+      ).toBe(
+        "https://hooks.slack.com/services/[REDACTED],https://hooks.slack.com/services/[REDACTED]",
+      );
+    });
+
+    it("masks one held by an attribute of another name", () => {
+      expect(
+        redactor.redactAttributes({
+          target: "https://hooks.slack.com/services/T000/B000/made-up-secret",
+        }),
+      ).toEqual({ target: "https://hooks.slack.com/services/[REDACTED]" });
+    });
+
+    it("masks one written into source, and leaves an expression", () => {
+      expect(
+        redactor.redactSource([
+          'const hook = "https://hooks.slack.com/services/T000/B000/made-up-secret";',
+          "await fetch(`https://hooks.slack.com/services/${path}`);",
+          "await fetch(`https://api.telegram.org/bot${token}/sendMessage`);",
+        ]),
+      ).toEqual([
+        'const hook = "https://hooks.slack.com/services/[REDACTED]";',
+        "await fetch(`https://hooks.slack.com/services/${path}`);",
+        "await fetch(`https://api.telegram.org/bot${token}/sendMessage`);",
+      ]);
+    });
+
+    it("writes the configured replacement as it is", () => {
+      const custom = new LogRedactor({ replacement: "$&***" });
+
+      expect(
+        custom.redactMessage("https://hooks.slack.com/services/T0/B0/made-up"),
+      ).toBe("https://hooks.slack.com/services/$&***");
+    });
+
+    it.each([
+      "GET https://example.com/services/T000/B000/orders",
+      "GET /api/webhooks/123/deliveries 200 4ms",
+      "see https://slack.com/help/articles/115005265063",
+      "https://hooks.slack.com/services/ answered 404",
+    ])("leaves %s as it is", (line) => {
+      expect(redactor.redactMessage(line)).toBe(line);
+    });
+
+    it("reads a run of address-like text in linear time", () => {
+      const startedAt = performance.now();
+
+      redactor.redactMessage("://hooks.slack.com/".repeat(32_768));
+      redactor.redactMessage("://" + "a-".repeat(131_072) + ".webhook.office");
+      redactor.redactMessage(
+        "https://hooks.slack.com/services/" + "a/".repeat(1_048_576),
+      );
+
+      expect(performance.now() - startedAt).toBeLessThan(1000);
+    });
+  });
+
   describe("bare tokens", () => {
     it("masks a JWT outside any header", () => {
       const jwt =

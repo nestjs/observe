@@ -3,6 +3,7 @@ import {
   normaliseKey,
   SensitiveKeyMatcher,
 } from "./sensitive-keys.js";
+import { maskWebhookSecrets } from "./webhook-secrets.js";
 
 /**
  * Query-string keys masked on top of the shared list in `sensitive-keys.ts`.
@@ -67,6 +68,10 @@ type KeyTest = (key: string) => boolean;
  * behind `#`: neither is a query string to URLSearchParams, but a server that
  * reads `;jsessionid=` and an OAuth callback's `#access_token=` both are.
  *
+ * A path is read for one thing only: the secret of a well-known webhook
+ * address, such as `https://hooks.slack.com/services/...`, which is masked
+ * wherever in the URL the address stands (see `webhook-secrets.ts`).
+ *
  * Masking is done in place, one parameter at a time. A parameter with nothing
  * to hide keeps the spelling it arrived with even beside a masked one, so a
  * `queryParamsObfuscateRegex` written for what requests carry still finds it.
@@ -93,7 +98,12 @@ export function redactUrlQuery(
   const isSensitive: KeyTest = (key) =>
     isUrlOnlySensitiveKey(key) || isSharedSensitive(key);
 
-  const redacted = redactUrl(url, isSensitive, isSharedSensitive, 0);
+  const redacted = redactUrl(
+    maskWebhookSecrets(url, REDACTED),
+    isSensitive,
+    isSharedSensitive,
+    0,
+  );
   return obfuscate ? redacted.replaceAll(obfuscate, REDACTED) : redacted;
 }
 
@@ -210,7 +220,13 @@ function redactParam(
   }
 
   const value = decodeComponent(rawValue);
-  const redacted = redactValue(value, isSensitive, isSharedSensitive, depth);
+  const redacted = redactValue(
+    // Again, on what was percent-encoded until here.
+    maskWebhookSecrets(value, REDACTED),
+    isSensitive,
+    isSharedSensitive,
+    depth,
+  );
   if (redacted === value) {
     return param;
   }
