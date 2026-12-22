@@ -83,3 +83,75 @@ describe("node:http requests", () => {
     ]);
   });
 });
+
+/**
+ * What a call to a webhook records: the span keeps the name it always had,
+ * from the method and host, and the URL loses the secret in its path.
+ */
+describe("the URL an outgoing call records", () => {
+  let opened: Array<{ name: string; url: unknown }>;
+  let unsubscribe: () => void;
+
+  beforeEach(() => {
+    opened = [];
+    const recorder = {
+      open: (_kind: string, name: string, tags: Record<string, unknown>) => {
+        opened.push({ name, url: tags["http.url"] });
+        return { spanId: "span", end: () => undefined };
+      },
+      isRecording: () => true,
+    } as unknown as OutgoingSpanRecorder;
+    unsubscribe = subscribeOutgoingHttp(recorder, () => undefined);
+  });
+
+  afterEach(() => unsubscribe());
+
+  const fetchTo = (origin: string, path: string) =>
+    channel("undici:request:create").publish({
+      request: { origin, path, method: "POST", headers: [] },
+    });
+
+  it("masks a Slack webhook's secret and keeps the span's name", () => {
+    fetchTo("https://hooks.slack.com", "/services/T000/B000/made-up-secret");
+
+    expect(opened).toEqual([
+      {
+        name: "POST hooks.slack.com",
+        url: "https://hooks.slack.com/services/[REDACTED]",
+      },
+    ]);
+  });
+
+  it("masks a Telegram bot's token over node:http too", () => {
+    const headers = new Map([["host", "api.telegram.org"]]);
+    const request = {
+      method: "POST",
+      protocol: "https:",
+      path: "/bot123:made-up-token/sendMessage",
+      getHeader: (name: string) => headers.get(name),
+      setHeader: (name: string, value: string) => headers.set(name, value),
+      once: () => undefined,
+    };
+
+    channel("http.client.request.created").publish({ request });
+    channel("http.client.request.start").publish({ request });
+
+    expect(opened).toEqual([
+      {
+        name: "POST api.telegram.org",
+        url: "https://api.telegram.org/bot[REDACTED]/sendMessage",
+      },
+    ]);
+  });
+
+  it("records any other address as it was", () => {
+    fetchTo("https://api.example.com", "/services/T000/B000/orders?page=2");
+
+    expect(opened).toEqual([
+      {
+        name: "POST api.example.com",
+        url: "https://api.example.com/services/T000/B000/orders?page=2",
+      },
+    ]);
+  });
+});

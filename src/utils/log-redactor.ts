@@ -5,6 +5,7 @@ import {
   createSensitiveKeyMatcher,
   SensitiveKeyMatcher,
 } from "./sensitive-keys.js";
+import { WEBHOOK_SECRETS } from "./webhook-secrets.js";
 
 /**
  * Strips secrets out of log lines before they leave the process.
@@ -697,6 +698,13 @@ function buildDefaultRules(
         /\b(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ABIA|ACCA)[0-9A-Z]{16}\b/g,
       replace: (replacement) => replacement,
     },
+    // Webhook addresses that carry their secret in the path. Some HTTP clients
+    // put the whole URL into the error they throw: `request to
+    // https://hooks.slack.com/services/... failed, reason: ...`.
+    ...WEBHOOK_SECRETS.map((pattern) => ({
+      pattern,
+      replace: (replacement: string, kept: string) => `${kept}${replacement}`,
+    })),
   ];
 }
 

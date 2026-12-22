@@ -51,7 +51,8 @@ export interface RedactionOptions {
   /**
    * Whether to apply the built-in patterns - bearer tokens, JWTs, AWS key ids,
    * PEM private keys, `key=value` secrets, the password in a URL
-   * (`scheme://user:password@host`) and Luhn-valid card numbers.
+   * (`scheme://user:password@host`), the secret in the path of a Slack, Discord,
+   * Microsoft Teams or Telegram bot address, and Luhn-valid card numbers.
    *
    * Disable only if you are replacing them wholesale with `patterns`; there is
    * no supported configuration in which forwarding logs unredacted is a good
@@ -569,10 +570,12 @@ export interface ObserveOptions {
      *
      * Applied *in addition to* the built-in redaction, which always masks the
      * values of well-known sensitive parameters (`token`, `password`, `code`,
-     * `signature`, ...) whether or not this is set. Use it for the parameters
-     * only your application knows are sensitive. It is matched against every
-     * URL the agent records: the request's own, a URL in a captured request
-     * header (`referer`, ...) and the URL of an outgoing HTTP call.
+     * `signature`, ...) and the secret in the path of a Slack, Discord,
+     * Microsoft Teams or Telegram bot address, whether or not this is set. Use
+     * it for what only your application knows is sensitive. It is matched
+     * against every URL the agent records, path and query: the request's own,
+     * a URL in a captured request header (`referer`, ...) and the URL of an
+     * outgoing HTTP call.
      * @default undefined
      */
     queryParamsObfuscateRegex?: RegExp;
@@ -791,7 +794,8 @@ export interface ObserveOptions {
    * A query span is named after its verb and table (`SELECT users`) and
    * carries the statement with every literal removed; bound parameters are
    * never read. An HTTP span is named after the method and host, and carries
-   * the URL with sensitive query parameters masked.
+   * the URL with sensitive query parameters masked, and with the secret in
+   * the path of a Slack, Discord, Microsoft Teams or Telegram bot address.
    */
   outgoing?:
     | false

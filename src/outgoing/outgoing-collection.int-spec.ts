@@ -7,7 +7,7 @@ import {
   IncomingHttpHeaders,
   Server,
 } from "http";
-import { connect } from "net";
+import { connect, LookupFunction } from "net";
 import pg from "pg";
 import request from "supertest";
 import { CompleteTraceEventNode } from "../interfaces/trace-events.interfaces.js";
@@ -44,6 +44,9 @@ const { ObserveModule, ObserveInstrument } = createObserveModule();
 
 let downstreamUrl = "";
 let pool: pg.Pool;
+
+/** Made up. Kept away from the code that uses it, which an error quotes. */
+const WEBHOOK_PATH = "/services/T000/B000/made-up-secret";
 
 @Injectable()
 class ReportsService {
@@ -86,6 +89,26 @@ class ReportsService {
       }).once("error", reject);
     });
   }
+
+  /**
+   * A Slack webhook, as far as the client can tell: its host resolves to the
+   * local listener. Fails the way node-fetch does, quoting what it called.
+   */
+  viaWebhook() {
+    const url = `http://hooks.slack.com:${new URL(downstreamUrl).port}${WEBHOOK_PATH}`;
+    const lookup: LookupFunction = (_hostname, options, callback) =>
+      options.all
+        ? callback(null, [{ address: "127.0.0.1", family: 4 }])
+        : callback(null, "127.0.0.1", 4);
+    return new Promise<void>((_resolve, reject) => {
+      httpGet(url, { lookup }, (response) => {
+        response.resume();
+        response.once("end", () =>
+          reject(new Error(`request to ${url} failed, reason: no_service`)),
+        );
+      }).once("error", reject);
+    });
+  }
 }
 
 @Controller()
@@ -118,6 +141,11 @@ class ReportsController {
   async nodeHttp() {
     await this.reports.viaNodeHttp();
     return { ok: true };
+  }
+
+  @Get("webhook")
+  webhook() {
+    return this.reports.viaWebhook();
   }
 }
 
@@ -276,5 +304,29 @@ describe("ObserveModule: outgoing spans", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].methodKey).toMatch(/^GET 127\.0\.0\.1:\d+$/);
     expect(calls[0].error).toBeUndefined();
+  });
+
+  it("records a webhook call without the secret in its path, in the URL and in the error quoting it", async () => {
+    await request(app.getHttpServer()).get("/webhook").expect(500);
+
+    const snapshot = await waitForSnapshot(
+      collected,
+      (item) => item.operationId === "/webhook",
+    );
+    const calls = spansOf(snapshot.traces as CompleteTraceEventNode[], "http");
+    const host = `hooks.slack.com:${new URL(downstreamUrl).port}`;
+    const recorded = JSON.stringify(snapshot);
+
+    expect(received).toHaveLength(1);
+    expect(calls).toHaveLength(1);
+    // Named by its host, as every call is: what it is grouped by is the same.
+    expect(calls[0].methodKey).toBe(`GET ${host}`);
+    expect(calls[0].tags?.["http.url"]).toBe(
+      `http://${host}/services/[REDACTED]`,
+    );
+    expect(recorded).toContain(
+      `request to http://${host}/services/[REDACTED] failed, reason: no_service`,
+    );
+    expect(recorded).not.toContain("made-up-secret");
   });
 });
