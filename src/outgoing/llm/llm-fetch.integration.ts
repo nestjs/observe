@@ -5,7 +5,7 @@ import {
   OutgoingSpanRecorder,
 } from "../outgoing-span.recorder.js";
 import {
-  llmProviderForHost,
+  llmProviderForUrl,
   modelFromRequestBody,
   modelFromUrlPath,
 } from "./llm-providers.js";
@@ -113,7 +113,7 @@ export function installLlmFetchObserver(): void {
     } catch {
       return original(input, init);
     }
-    const provider = llmProviderForHost(target.host, config.extraHosts);
+    const provider = llmProviderForUrl(target, config.extraHosts);
     // Outside a traced operation there is no span to tag.
     if (!provider || !config.recorder.isRecording()) {
       return original(input, init);
