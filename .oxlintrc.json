@@ -75,6 +75,28 @@
           }
         ]
       }
+    },
+    {
+      "files": [
+        "src/swagger/endpoint-numbers.plugin.ts"
+      ],
+      "rules": {
+        "unicorn/consistent-function-scoping": "off",
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": [
+                  "*"
+                ],
+                "allowTypeImports": true,
+                "message": "The functions of this file are written into the Swagger page as text: value imports do not exist there."
+              }
+            ]
+          }
+        ]
+      }
     }
   ]
 }
