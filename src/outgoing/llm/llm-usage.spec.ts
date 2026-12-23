@@ -126,6 +126,26 @@ describe("normalizeUsage", () => {
     ).toEqual({ inputTokens: 100, outputTokens: 20, cachedInputTokens: 40 });
   });
 
+  it("adds xAI's reasoning tokens to its output, and OpenAI's only once", () => {
+    // The example of xAI's API reference: 32 + 9 + 94 = 135.
+    expect(
+      normalizeUsage({
+        prompt_tokens: 32,
+        completion_tokens: 9,
+        total_tokens: 135,
+        completion_tokens_details: { reasoning_tokens: 94 },
+      }),
+    ).toEqual({ inputTokens: 32, outputTokens: 103 });
+    expect(
+      normalizeUsage({
+        prompt_tokens: 32,
+        completion_tokens: 103,
+        total_tokens: 135,
+        completion_tokens_details: { reasoning_tokens: 94 },
+      }),
+    ).toEqual({ inputTokens: 32, outputTokens: 103 });
+  });
+
   it("adds Anthropic's cache reads and writes to its input", () => {
     expect(
       normalizeUsage({
