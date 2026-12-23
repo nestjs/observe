@@ -485,6 +485,54 @@ describe("EventStreamUsageReader", () => {
     }
   });
 
+  it("reads Claude's own events in the chunks of an invoke stream", () => {
+    const chunk = (event: object) =>
+      eventStreamMessage("chunk", {
+        bytes: Buffer.from(JSON.stringify(event)).toString("base64"),
+        p: "abcdefgh",
+      });
+    const reader = new EventStreamUsageReader();
+    for (const message of [
+      chunk({
+        type: "message_start",
+        message: {
+          model: "claude-sonnet-4-5-20250929",
+          usage: {
+            input_tokens: 12,
+            cache_read_input_tokens: 100,
+            cache_creation_input_tokens: 20,
+            output_tokens: 1,
+          },
+        },
+      }),
+      chunk({
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "Your usage: élevé" },
+      }),
+      chunk({
+        type: "message_delta",
+        delta: { stop_reason: "end_turn" },
+        usage: { output_tokens: 30 },
+      }),
+      chunk({
+        type: "message_stop",
+        "amazon-bedrock-invocationMetrics": {
+          inputTokenCount: 12,
+          outputTokenCount: 30,
+        },
+      }),
+    ]) {
+      reader.push(message);
+    }
+    expect(reader.finish()).toEqual({
+      model: "claude-sonnet-4-5-20250929",
+      inputTokens: 132,
+      outputTokens: 30,
+      cachedInputTokens: 100,
+    });
+  });
+
   it("lets an oversized message pass unread and reads what follows", () => {
     const reader = new EventStreamUsageReader();
     const stream = Buffer.concat([
