@@ -587,7 +587,7 @@ SLOs need a plan that has them - Scale or Enterprise. On any other plan, declara
 
 ## Production numbers on the Swagger page
 
-`observeSwagger()` puts what each endpoint did in the last 24 hours on the page `@nestjs/swagger` serves: its P95, how much of it failed and how often it was called. An endpoint you open also shows the day hour by hour, and lists the status codes it answered with that its documentation leaves out.
+`observeSwagger()` puts what each endpoint did in the last 24 hours on the page `@nestjs/swagger` serves: its P95, how much of it failed and how often it was called. An endpoint you open also shows the day hour by hour, and lists the status codes below 500 it answered with that its documentation leaves out.
 
 ```ts
 import { observeSwagger } from "@nestjs/observe";
