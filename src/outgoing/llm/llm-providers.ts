@@ -29,9 +29,13 @@ const EXACT_HOSTS: ReadonlyMap<string, string> = new Map([
 
 /** Hosts that carry a tenant or a region in a subdomain. */
 const HOST_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  // The hosts of projects with data residency, `eu.api.openai.com`.
+  [/^[a-z]{2}\.api\.openai\.com$/, "openai"],
   [/^[a-z0-9-]+\.openai\.azure\.com$/, "azure-openai"],
   [/^[a-z0-9-]+\.services\.ai\.azure\.com$/, "azure-openai"],
-  [/^[a-z0-9-]+-aiplatform\.googleapis\.com$/, "vertex"],
+  // Vertex's `global` location has no region in its host, and its `us` and
+  // `eu` ones have it after the service's name.
+  [/^(?:[a-z0-9-]+-)?aiplatform(?:\.[a-z]+\.rep)?\.googleapis\.com$/, "vertex"],
   [/^bedrock-runtime\.[a-z0-9-]+\.amazonaws\.com$/, "bedrock"],
 ];
 
@@ -55,6 +59,25 @@ export function llmProviderForHost(
     return "custom";
   }
   return undefined;
+}
+
+/**
+ * The provider a call to `url` goes to, or undefined when it is not one.
+ *
+ * An Azure resource's `cognitiveservices.azure.com` host serves its speech
+ * and vision APIs too: there, only the paths under `/openai/` are a model's.
+ */
+export function llmProviderForUrl(
+  url: URL,
+  extraHosts?: ReadonlySet<string>,
+): string | undefined {
+  if (
+    url.hostname.endsWith(".cognitiveservices.azure.com") &&
+    /^\/+openai\//.test(url.pathname)
+  ) {
+    return "azure-openai";
+  }
+  return llmProviderForHost(url.host, extraHosts);
 }
 
 /** Most of a request body read for its `model` field. Prompts can be megabytes. */
