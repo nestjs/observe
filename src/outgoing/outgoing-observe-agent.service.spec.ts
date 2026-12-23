@@ -30,6 +30,14 @@ const nested = vi.hoisted(() => {
       command() {}
     },
   });
+  const tedious = () => ({
+    Connection: class {
+      execSql() {}
+      execSqlBatch() {}
+      execute() {}
+      callProcedure() {}
+    },
+  });
   const drivers = [
     {
       driver: "pg",
@@ -60,6 +68,13 @@ const nested = vi.hoisted(() => {
       copy: mongodb,
       methods: ["command"],
       dependents: ["@hokify/agenda", "connect-mongodb-session", "@keyv/mongo"],
+    },
+    {
+      driver: "tedious",
+      specifier: "tedious",
+      copy: tedious,
+      methods: ["execSql", "execSqlBatch", "execute", "callProcedure"],
+      dependents: ["@mikro-orm/mssql", "@sequelize/mssql"],
     },
   ];
   return {
