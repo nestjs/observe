@@ -1,4 +1,8 @@
-import { describeSqlStatement, SqlDialect } from "./sql-statement.util.js";
+import {
+  describeSanitizedSqlStatement,
+  describeSqlStatement,
+  SqlDialect,
+} from "./sql-statement.util.js";
 
 const DIALECTS: SqlDialect[] = ["postgresql", "mysql"];
 
@@ -187,6 +191,105 @@ describe.each(DIALECTS)("describeSqlStatement (%s)", (dialect) => {
     expect(describeSqlStatement(sql, dialect).statement).toBe(
       `SELECT ${"a".repeat(2041)}`,
     );
+  });
+});
+
+describe("naming a SELECT with a subquery in it", () => {
+  it.each([
+    [
+      "a subquery column",
+      "SELECT u.id, (SELECT COUNT(*) FROM posts p WHERE p.author_id = u.id) AS posts FROM users u",
+      "SELECT users",
+    ],
+    [
+      "a subquery column in a derived table",
+      "SELECT * FROM (SELECT u.id, (SELECT COUNT(*) FROM posts) AS posts FROM users u LIMIT 10) u LEFT JOIN roles r ON r.user_id = u.id",
+      "SELECT users",
+    ],
+    [
+      "a subquery column in a parenthesised union",
+      "(SELECT id, (SELECT 1 FROM posts) AS posts FROM users) UNION SELECT id, 0 FROM admins",
+      "SELECT users",
+    ],
+    [
+      "a subquery column after one called from",
+      'SELECT m."from", (SELECT COUNT(*) FROM posts) AS posts FROM users m',
+      "SELECT users",
+    ],
+    [
+      "a subquery column in the first half of a union",
+      "SELECT 'all' AS kind, (SELECT COUNT(*) FROM users) AS n UNION ALL SELECT kind, n FROM stats",
+      "SELECT users",
+    ],
+    [
+      "a subquery column in the first of two statements",
+      "SELECT (SELECT COUNT(*) FROM users) AS n; SELECT * FROM posts",
+      "SELECT users",
+    ],
+    [
+      "a derived table that opens with a CTE",
+      "SELECT COUNT(*) FROM (WITH recent AS (SELECT * FROM users) SELECT * FROM recent) t",
+      "SELECT users",
+    ],
+    [
+      "a table only in a subquery column",
+      "SELECT (SELECT COUNT(*) FROM users) AS users, (SELECT COUNT(*) FROM posts) AS posts",
+      "SELECT users",
+    ],
+    [
+      "a table only in a condition",
+      "SELECT 1 AS row_exists FROM (SELECT 1 AS dummy_column) dummy_table WHERE EXISTS (SELECT 1 FROM users)",
+      "SELECT users",
+    ],
+  ])("%s", (_name, sql, operation) => {
+    for (const dialect of DIALECTS) {
+      expect(describeSqlStatement(sql, dialect).operation).toBe(operation);
+    }
+  });
+});
+
+describe("naming a statement longer than what is kept of it", () => {
+  // What TypeORM selects for `find({ relations })`: every column, aliased.
+  const columnsOf = (alias: string) =>
+    Array.from(
+      { length: 15 },
+      (_, i) => `"${alias}"."column_${i}" AS "${alias}_column_${i}"`,
+    ).join(", ");
+  const joined = `SELECT ${columnsOf("Order")}, ${columnsOf("Order__Order_customer")}, ${columnsOf("Order__Order_items")}`;
+
+  it("finds a table past the cut", () => {
+    const described = describeSqlStatement(
+      `${joined} FROM "orders" "Order" LEFT JOIN "customers" "Order__Order_customer" ON 1 = 1`,
+      "postgresql",
+    );
+    expect(described.operation).toBe("SELECT orders");
+    expect(described.statement).toHaveLength(2048);
+    expect(described.statement).not.toContain("FROM");
+  });
+
+  it("reads the whole name of a table the cut falls in", () => {
+    const padding = "a".repeat(2048 - "SELECT  FROM cust".length);
+    const described = describeSqlStatement(
+      `SELECT ${padding} FROM customers`,
+      "postgresql",
+    );
+    expect(described.statement.endsWith("FROM cust")).toBe(true);
+    expect(described.operation).toBe("SELECT customers");
+  });
+
+  it("takes no table from a subquery when the query's own is out of reach", () => {
+    const padding = joined.slice("SELECT ".length);
+    const sql = `${joined}, (SELECT COUNT(*) FROM "items") AS "n", ${padding}, ${padding}, ${padding} FROM "orders"`;
+    expect(sql.lastIndexOf("FROM")).toBeGreaterThan(8192);
+    expect(describeSqlStatement(sql, "postgresql").operation).toBe("SELECT");
+  });
+
+  it("names a SQL Server query the same way", () => {
+    const query = joined.replace(/"(\w+)"/g, "[$1]");
+    expect(
+      describeSanitizedSqlStatement(`${query} FROM [dbo].[orders] [Order]`)
+        .operation,
+    ).toBe("SELECT dbo.orders");
   });
 });
 

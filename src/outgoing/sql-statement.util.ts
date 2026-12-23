@@ -91,6 +91,47 @@ function withoutFunctionArguments(statement: string): string {
   return text + statement.slice(copied);
 }
 
+/** How many parentheses open at the start of `text`. */
+function openingParentheses(text: string): number {
+  return /^[\s(]*/.exec(text)![0].replace(/\s/g, "").length;
+}
+
+/** What `fromOwnTable` stops at. A quoted `"from"` is a column. */
+const QUERY_BOUNDARY = /[();]|(?<![\w"`[])(?:FROM|UNION)\b/gi;
+
+/**
+ * `statement` from the `FROM` of the query itself, not of a subquery among
+ * its columns. A derived table is followed into, to the `FROM` it has. A
+ * query with no `FROM` of its own is given back as far as it is shipped.
+ */
+function fromOwnTable(statement: string): string {
+  let clause = statement.slice(0, MAX_STATEMENT_LENGTH);
+  let depth = 0;
+  let queryDepth = openingParentheses(statement);
+  for (const { 0: token, index } of statement.matchAll(QUERY_BOUNDARY)) {
+    if (token === "(") {
+      depth++;
+    } else if (token === ")") {
+      depth--;
+      if (depth < queryDepth) {
+        break;
+      }
+    } else if (depth === queryDepth) {
+      if (token.toUpperCase() !== "FROM") {
+        break;
+      }
+      clause = statement.slice(index);
+      const source = clause.slice(token.length);
+      const nested = openingParentheses(source);
+      if (!nested || /^[\s(]*WITH\b/i.test(source)) {
+        break;
+      }
+      queryDepth += nested;
+    }
+  }
+  return clause;
+}
+
 export interface SqlStatementDescription {
   /**
    * A low-cardinality label: the verb and the table, `SELECT users`. It names
@@ -257,19 +298,21 @@ export function describeSqlStatement(
 export function describeSanitizedSqlStatement(
   sql: string,
 ): SqlStatementDescription {
-  const statement = sql
+  const text = sql
     .replace(/\(\s*\?(?:\s*,\s*\?)+\s*\)/g, "(?)")
     .replace(/\(\s*\$\d+(?:\s*,\s*\$\d+)+\s*\)/g, "($n)")
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, MAX_STATEMENT_LENGTH);
+    .trim();
+  const statement = text.slice(0, MAX_STATEMENT_LENGTH);
 
   const verb = /^[\s(]*([A-Za-z]+)/.exec(statement)?.[1]?.toUpperCase();
   if (!verb) {
     return { operation: "QUERY", statement };
   }
+  // Past the cut too: the columns an ORM selects can fill what is kept.
+  const searched = withoutFunctionArguments(text);
   const table = TABLE_AFTER[verb]
-    ?.exec(withoutFunctionArguments(statement))?.[1]
+    ?.exec(verb === "SELECT" ? fromOwnTable(searched) : searched)?.[1]
     ?.replace(/["`[\]]/g, "")
     .slice(0, MAX_IDENTIFIER_LENGTH);
   return { operation: table ? `${verb} ${table}` : verb, statement };
