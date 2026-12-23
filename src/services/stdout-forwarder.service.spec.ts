@@ -1,5 +1,6 @@
 import { ConsoleLogger, Logger } from "@nestjs/common";
 import { AsyncLocalStorage } from "async_hooks";
+import { pino } from "pino";
 import { ObserveAgentSharedBuffer } from "../agent/observe-agent.shared-buffer.js";
 import { ObserveModuleOptionsWithDefaults } from "../interfaces/index.js";
 import { CALLER_METADATA_KEY } from "../observe.constants.js";
@@ -916,6 +917,50 @@ describe("StdoutForwarderService", () => {
       expect(
         buffer.entries.map((entry) => [entry.level, entry.text]),
       ).toContainEqual(["error", "charge failed"]);
+    });
+
+    it("forwards the lines pino writes past process.stdout", () => {
+      const service = build({
+        http: { queryParamsObfuscateRegex: /ssn=[^&]*/ },
+      });
+      const logger = pino({}, { fd: 1, write: () => {} } as never);
+      const url = "/callback?ssn=1234&next=%2Freset%3Ftoken%3Dabc";
+
+      service.start();
+      write(service, "a line still being written");
+      als.run(new Map([[TRACE_ID_KEY, "trace-1"]]), () =>
+        logger.warn({ context: "Auth", password: "x", req: { url } }, "failed"),
+      );
+      service.onModuleDestroy();
+      logger.warn("after shutdown");
+
+      expect(buffer.entries[0]).toMatchObject({
+        text: "failed",
+        level: "warn",
+        context: "Auth",
+        traceId: "trace-1",
+        attributes: { password: "[REDACTED]" },
+      });
+      expect(JSON.stringify(buffer.entries)).not.toMatch(/1234|abc/);
+      expect(buffer.entries.map((entry) => entry.text)).toEqual([
+        "failed",
+        "a line still being written",
+      ]);
+    });
+
+    it("redacts by key what pino logs without a message", () => {
+      const service = build({ redaction: { keys: ["answers"] } });
+      const logger = pino({}, { fd: 1, write: () => {} } as never);
+
+      service.start();
+      logger.info({ form: { id: 7, answers: ["blue", "42"] } });
+      logger.info({ form: { answers: "x".repeat(20_000) } });
+      service.onModuleDestroy();
+
+      expect(buffer.entries.map((entry) => entry.text)).toEqual([
+        '{"form":{"id":7,"answers":[REDACTED]}}',
+        expect.stringMatching(/^\[observe\] a record of \d+ characters/),
+      ]);
     });
 
     it("keeps a fragment on stdout apart from one on stderr", () => {

@@ -497,6 +497,9 @@ export interface ObserveOptions {
   /**
    * Whether to forward logs to the Observe APM.
    * If true, logs will be forwarded to the Agent for correlation with traces.
+   *
+   * That is what `ConsoleLogger`, pino and `console` write to stdout and
+   * stderr. What a pino `transport` or `pino-pretty` writes is not read.
    * @default false
    */
   forwardLogs?: boolean;

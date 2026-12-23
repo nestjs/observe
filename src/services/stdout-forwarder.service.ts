@@ -16,6 +16,8 @@ import {
   stripAnsi,
 } from "../utils/log-line.parser.js";
 import { LogRedactor } from "../utils/log-redactor.js";
+import { onPinoOutput } from "../utils/pino-output.util.js";
+import { redactUrlQuery, toGlobalRegExp } from "../utils/redact-url-query.js";
 import {
   CALLER_METADATA_KEY,
   OBSERVE_OPTIONS,
@@ -148,6 +150,7 @@ export class StdoutForwarderService implements OnModuleInit, OnModuleDestroy {
     ForwardedStream,
     typeof process.stdout.write
   > | null = null;
+  private stopPinoOutput?: () => void;
 
   /**
    * Null only when redaction has been switched off explicitly. Defaulting to on
@@ -156,6 +159,9 @@ export class StdoutForwarderService implements OnModuleInit, OnModuleDestroy {
    * it wrong is a credential in someone else's database.
    */
   private readonly redactor: LogRedactor | null;
+
+  /** Masks the URL of a request in a log line as the request's own is. */
+  private readonly redactUrl: (url: string) => string;
 
   constructor(
     @Inject(OBSERVE_OPTIONS)
@@ -167,6 +173,10 @@ export class StdoutForwarderService implements OnModuleInit, OnModuleDestroy {
       this.options.redaction?.enabled === false
         ? null
         : new LogRedactor(this.options.redaction);
+    const obfuscate = toGlobalRegExp(
+      this.options.http?.queryParamsObfuscateRegex,
+    );
+    this.redactUrl = (url) => redactUrlQuery(url, this.redactor, obfuscate);
 
     if (this.options.forwardLogs && this.options.enabled !== false) {
       this.start();
@@ -215,6 +225,18 @@ export class StdoutForwarderService implements OnModuleInit, OnModuleDestroy {
     for (const name of FORWARDED_STREAMS) {
       this.patch(name);
     }
+    this.stopPinoOutput = onPinoOutput((record) => this.forwardRecord(record));
+  }
+
+  /** A record is a line by itself, whatever else is still being written. */
+  private forwardRecord(record: string) {
+    try {
+      this.observeAgentSharedBuffer.pushLogs(
+        this.toLogEntries([record], this.als.getStore()),
+      );
+    } catch {
+      // Silent for the reason `patch` gives.
+    }
   }
 
   private patch(name: ForwardedStream) {
@@ -251,6 +273,7 @@ export class StdoutForwarderService implements OnModuleInit, OnModuleDestroy {
     if (!this.originalWrites) {
       return;
     }
+    this.stopPinoOutput?.();
     for (const name of FORWARDED_STREAMS) {
       // Deleting the entry being visited is safe while iterating a Map.
       for (const writer of this.partialLines[name].keys()) {
@@ -365,7 +388,7 @@ export class StdoutForwarderService implements OnModuleInit, OnModuleDestroy {
     for (let index = 0; index < read; index += 1) {
       const line = lines[index];
       // Parsed whole: see `MAX_REDACTED_LENGTH`.
-      const parsed = parseLogLine(line);
+      const parsed = parseLogLine(line, this.redactUrl);
       const message = messages.at(-1);
       if (
         message !== undefined &&
@@ -389,7 +412,11 @@ export class StdoutForwarderService implements OnModuleInit, OnModuleDestroy {
           head: parsed,
           // A bracket read as the context is redacted with the message - see
           // `splitContext`.
-          lines: [(parsed.unsplit ?? parsed.message) + (suffix ?? "")],
+          lines: [
+            parsed.messageFields
+              ? this.fieldsText(parsed.messageFields, line.length)
+              : (parsed.unsplit ?? parsed.message) + (suffix ?? ""),
+          ],
           longest: line.length,
           suffix,
         });
@@ -442,6 +469,19 @@ export class StdoutForwarderService implements OnModuleInit, OnModuleDestroy {
       );
     }
     return entries;
+  }
+
+  /**
+   * The text of a record that is all fields, redacted by key as attributes
+   * are - and left out where they are, past what the redactor may be given.
+   */
+  private fieldsText(fields: Record<string, unknown>, length: number): string {
+    if (!this.redactor) {
+      return JSON.stringify(fields);
+    }
+    return length > MAX_REDACTED_LENGTH
+      ? `[observe] a record of ${length} characters and no message not forwarded`
+      : JSON.stringify(this.redactor.redactAttributes(fields));
   }
 
   /**

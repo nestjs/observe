@@ -1,3 +1,4 @@
+import { hostname } from "node:os";
 import { parseLogLine, stripAnsi } from "./log-line.parser.js";
 
 /**
@@ -120,6 +121,134 @@ describe("parseLogLine", () => {
       expect(named.attributes).toEqual({ level: "notice" });
       expect(numeric.level).toBeUndefined();
       expect(numeric.attributes).toEqual({ level: 30 });
+    });
+  });
+
+  describe("pino's records", () => {
+    const record = (fields: Record<string, unknown>) =>
+      parseLogLine(
+        JSON.stringify({ time: 1, pid: 1, hostname: hostname(), ...fields }),
+      );
+
+    it("reads the message, the context and the fields", () => {
+      expect(
+        record({
+          level: 40,
+          context: "OrdersService",
+          orderId: "o-1",
+          msg: "low stock",
+        }),
+      ).toEqual({
+        level: "warn",
+        context: "OrdersService",
+        traceId: undefined,
+        message: "low stock",
+        attributes: { orderId: "o-1" },
+        format: "json",
+      });
+    });
+
+    it.each([
+      [10, "verbose"],
+      [20, "debug"],
+      [30, "log"],
+      [40, "warn"],
+      [50, "error"],
+      [60, "fatal"],
+      ["info", "log"],
+    ])("maps the level %s onto %s", (written, mapped) => {
+      expect(record({ level: written, msg: "order placed" }).level).toBe(
+        mapped,
+      );
+    });
+
+    it("keeps a custom level as an attribute", () => {
+      const parsed = record({ level: 35, msg: "order placed" });
+
+      expect(parsed.level).toBeUndefined();
+      expect(parsed.attributes).toEqual({ level: 35 });
+    });
+
+    it("reads an object logged without a message as the message", () => {
+      const parsed = record({ level: 20, orderId: "o-1" });
+
+      expect(parsed).toMatchObject({
+        level: "debug",
+        message: '{"orderId":"o-1"}',
+      });
+      expect(parsed.attributes).toBeUndefined();
+    });
+
+    it("reads a message written under another key, and keeps a field of that name", () => {
+      expect(record({ level: 50, message: "declined" }).message).toBe(
+        "declined",
+      );
+      expect(
+        record({ level: 50, message: "declined", msg: "payment failed" }),
+      ).toMatchObject({
+        message: "payment failed",
+        attributes: { message: "declined" },
+      });
+    });
+
+    it("reads a record without pino's own time, or with named levels", () => {
+      const base = { pid: 1, hostname: hostname(), context: "Orders" };
+
+      for (const fields of [
+        { level: 30, timestamp: "2026-12-23T10:00:00Z", msg: "placed" },
+        { level: "info", msg: "placed" },
+      ]) {
+        const line = JSON.stringify({ ...base, ...fields });
+        expect(parseLogLine(line)).toMatchObject({
+          level: "log",
+          context: "Orders",
+          message: "placed",
+        });
+      }
+      expect(
+        parseLogLine(JSON.stringify({ ...base, level: "info", id: 1 })),
+      ).toMatchObject({ level: "log", message: '{"id":1}' });
+    });
+
+    it("keeps a field named like one of pino's or of the parser's", () => {
+      const fields = { hostname: "db-1", traceId: "t-1", context: { id: 1 } };
+      const parsed = record({ level: 50, msg: "refused", ...fields });
+
+      expect(parsed.attributes).toEqual(fields);
+      expect(parsed.traceId).toBeUndefined();
+    });
+
+    it("keeps only the masked URL of a request, not its parsed query", () => {
+      const line = JSON.stringify({
+        level: 30,
+        time: 1,
+        req: {
+          method: "GET",
+          url: "/callback?code=secret",
+          query: { code: "secret" },
+          headers: { referer: "/login?code=secret", host: "api" },
+        },
+        msg: "request completed",
+      });
+
+      expect(
+        parseLogLine(line, (url) => url.replace("secret", "***")).attributes,
+      ).toEqual({
+        req: {
+          method: "GET",
+          url: "/callback?code=***",
+          headers: { referer: "/login?code=***", host: "api" },
+        },
+      });
+    });
+
+    it("leaves another logger's record its own message", () => {
+      const parsed = parseLogLine(
+        JSON.stringify({ level: "info", message: "sent", msg: "sms text" }),
+      );
+
+      expect(parsed.message).toBe("sent");
+      expect(parsed.attributes).toEqual({ msg: "sms text" });
     });
   });
 
