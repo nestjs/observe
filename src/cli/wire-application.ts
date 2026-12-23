@@ -339,53 +339,8 @@ function wireMain(
   moduleImport: TS.ImportDeclaration,
 ): string {
   const style = styleOf(ts, source, text);
-  const { eol, unit } = style;
-  const edits: TextEdit[] = [];
-
-  const args = create.arguments;
-  const last = args[args.length - 1];
-  if (args.length >= 2 && ts.isObjectLiteralExpression(last)) {
-    if (
-      last.properties.some(
-        (property) => propertyName(ts, property) === "instrument",
-      )
-    ) {
-      throw new ManualStep(
-        `NestFactory.create() in ${path} already has an instrument option`,
-      );
-    }
-    if (last.properties.length === 0) {
-      edits.push({
-        start: last.getStart(source),
-        end: last.getEnd(),
-        text: "{ instrument: ObserveInstrument }",
-      });
-    } else {
-      const lastProperty = last.properties[last.properties.length - 1];
-      const separator = startsLine(text, last.getStart(source) + 1)
-        ? `${eol}${lineIndent(text, lastProperty.getStart(source))}`
-        : " ";
-      edits.push({
-        start: lastProperty.getEnd(),
-        end: lastProperty.getEnd(),
-        text: `,${separator}instrument: ObserveInstrument`,
-      });
-    }
-  } else if (startsLine(text, args.pos)) {
-    // Arguments a line each: the options as one more line.
-    edits.push({
-      start: last.getEnd(),
-      end: last.getEnd(),
-      text: `,${eol}${lineIndent(text, last.getStart(source))}{ instrument: ObserveInstrument }`,
-    });
-  } else {
-    const indent = lineIndent(text, create.getStart(source));
-    edits.push({
-      start: last.getEnd(),
-      end: last.getEnd(),
-      text: `, {${eol}${indent}${unit}instrument: ObserveInstrument,${eol}${indent}}`,
-    });
-  }
+  const { eol } = style;
+  const edits = [instrumentEdit(ts, path, text, source, create, style)];
 
   const bindings = moduleImport.importClause?.namedBindings;
   if (bindings && ts.isNamedImports(bindings) && bindings.elements.length > 0) {
@@ -404,6 +359,163 @@ function wireMain(
     });
   }
   return applyEdits(text, edits);
+}
+
+/** `instrument` in the options of `NestFactory.create()`, or in new ones. */
+function instrumentEdit(
+  ts: TypeScript,
+  path: string,
+  text: string,
+  source: TS.SourceFile,
+  create: TS.CallExpression,
+  style: Style,
+): TextEdit {
+  const options = findOptions(ts, create);
+  if (options && setsInstrument(ts, resolveValue(ts, options))) {
+    throw new ManualStep(
+      `NestFactory.create() in ${path} already has an instrument option`,
+    );
+  }
+  if (options) {
+    return addInstrument(ts, text, source, options, style);
+  }
+  const args = create.arguments;
+  const last = args[args.length - 1];
+  const { eol, unit } = style;
+  const indent = lineIndent(text, create.getStart(source));
+  const argumentIndent = lineIndent(text, last.getStart(source));
+  // Arguments a line each: the options as one more line.
+  const added = startsLine(text, args.pos)
+    ? `${eol}${argumentIndent}{ instrument: ObserveInstrument }`
+    : ` {${eol}${indent}${unit}instrument: ObserveInstrument,${eol}${indent}}`;
+  return { start: last.getEnd(), end: last.getEnd(), text: `,${added}` };
+}
+
+/**
+ * The options `NestFactory.create()` is given, if any. The second argument may
+ * be an HTTP adapter instead: Nest ignores a third one after options.
+ */
+function findOptions(
+  ts: TypeScript,
+  create: TS.CallExpression,
+): TS.Expression | undefined {
+  const [, second, third] = create.arguments;
+  return third ?? (second && isOptions(ts, second) ? second : undefined);
+}
+
+/** Whether a value, its type or else its name says it is Nest's options. */
+function isOptions(ts: TypeScript, argument: TS.Expression): boolean {
+  const variable = findVariable(ts, argument);
+  const value = resolveValue(ts, argument);
+  if (ts.isObjectLiteralExpression(value)) {
+    return true;
+  }
+  if (ts.isNewExpression(value)) {
+    return false;
+  }
+  const type = isTyped(ts, argument) ? argument.type : variable?.type;
+  return /(options|config)$/i.test(type?.getText() ?? nameOf(ts, argument));
+}
+
+/** The last name in an expression: `nest` of `config.nest`, `f` of `f(x)`. */
+function nameOf(ts: TypeScript, expression: TS.Expression): string {
+  if (ts.isAwaitExpression(expression) || ts.isCallExpression(expression)) {
+    return nameOf(ts, expression.expression);
+  }
+  return ts.isPropertyAccessExpression(expression)
+    ? expression.name.text
+    : expression.getText();
+}
+
+function setsInstrument(ts: TypeScript, options: TS.Expression): boolean {
+  return (
+    ts.isObjectLiteralExpression(options) &&
+    options.properties.some(
+      (property) => propertyName(ts, property) === "instrument",
+    )
+  );
+}
+
+/** `instrument` as the last property of the options, wherever they are. */
+function addInstrument(
+  ts: TypeScript,
+  text: string,
+  source: TS.SourceFile,
+  given: TS.Expression,
+  { eol }: Style,
+): TextEdit {
+  const options = withoutType(ts, given);
+  if (!ts.isObjectLiteralExpression(options)) {
+    return {
+      start: given.getStart(source),
+      end: given.getEnd(),
+      text: `{ ...${given.getText(source)}, instrument: ObserveInstrument }`,
+    };
+  }
+  const lastProperty = options.properties.at(-1);
+  if (!lastProperty) {
+    return {
+      start: options.getStart(source),
+      end: options.getEnd(),
+      text: "{ instrument: ObserveInstrument }",
+    };
+  }
+  const separator = startsLine(text, options.getStart(source) + 1)
+    ? `${eol}${lineIndent(text, lastProperty.getStart(source))}`
+    : " ";
+  return {
+    start: lastProperty.getEnd(),
+    end: lastProperty.getEnd(),
+    text: `,${separator}instrument: ObserveInstrument`,
+  };
+}
+
+/** What an expression stands for: without its type, and through a variable. */
+function resolveValue(
+  ts: TypeScript,
+  expression: TS.Expression,
+): TS.Expression {
+  const initializer = findVariable(ts, expression)?.initializer;
+  return withoutType(ts, initializer ?? expression);
+}
+
+function withoutType(ts: TypeScript, expression: TS.Expression): TS.Expression {
+  return isTyped(ts, expression) ? expression.expression : expression;
+}
+
+function isTyped(
+  ts: TypeScript,
+  expression: TS.Expression,
+): expression is TS.AsExpression | TS.SatisfiesExpression {
+  // `satisfies` came with TypeScript 4.9.
+  return (
+    ts.isAsExpression(expression) || ts.isSatisfiesExpression?.(expression)
+  );
+}
+
+/** The variable an identifier names, from the innermost block it is seen in. */
+function findVariable(
+  ts: TypeScript,
+  expression: TS.Expression,
+): TS.VariableDeclaration | undefined {
+  const identifier = withoutType(ts, expression);
+  if (!ts.isIdentifier(identifier)) {
+    return undefined;
+  }
+  for (let node: TS.Node = expression; node; node = node.parent) {
+    const statements =
+      ts.isBlock(node) || ts.isSourceFile(node) ? [...node.statements] : [];
+    const found = statements
+      .filter(ts.isVariableStatement)
+      .flatMap(({ declarationList }) => declarationList.declarations)
+      .find(
+        ({ name }) => ts.isIdentifier(name) && name.text === identifier.text,
+      );
+    if (found) {
+      return found;
+    }
+  }
+  return undefined;
 }
 
 /** How the file is written, so what is added reads like the rest of it. */
