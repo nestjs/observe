@@ -593,18 +593,24 @@ SLOs need a plan that has them - Scale or Enterprise. On any other plan, declara
 import { observeSwagger } from "@nestjs/observe";
 
 const document = SwaggerModule.createDocument(app, config);
-SwaggerModule.setup("docs", app, document, observeSwagger("docs", app));
+SwaggerModule.setup(
+  "docs",
+  app,
+  document,
+  observeSwagger("docs", app, document),
+);
 ```
 
-It takes the same path and application as `SwaggerModule.setup()`. The page's own options, if it has any, go in third: `observeSwagger("docs", app, { customSiteTitle: "Orders" })`.
+It takes the same path, application and document as `SwaggerModule.setup()`. The page's own options, if it has any, go in fourth: `observeSwagger("docs", app, document, { customSiteTitle: "Orders" })`.
 
 The application reads the numbers with its API key, and a key only sends telemetry until you allow more: in the project's **API keys**, open the key's menu and choose **Allow reading endpoint numbers**. Until then the page stays as it was, and the log says why.
 
-- **Whoever can open the page can read the numbers.** They are served beside it, as `docs/observe-numbers.json`, so what keeps others from `/docs` has to cover `/docs/*` too.
-- **A page served locally can show production.** Pass that application's key as the fourth argument, with the name to show above the numbers. It works with `enabled: false` too, and in an application without `ObserveModule`.
+- **Whoever can open the page can read the numbers.** They are served beside it, as `docs/observe-numbers.json`. What keeps others from `/docs/*` keeps them from the numbers too, wherever it is registered, as long as that is before `SwaggerModule.setup()` is called.
+- **Only the endpoints in the document have numbers.** A route you hide with `@ApiExcludeEndpoint()` isn't served, nor is the address of a request no route answered. On a page that offers several documents, the numbers are on this application's own.
+- **A page served locally can show production.** Pass that application's key as the fifth argument, with the name to show above the numbers. It works with `enabled: false` too, and in an application without `ObserveModule`.
 
   ```ts
-  observeSwagger("docs", app, {}, {
+  observeSwagger("docs", app, document, undefined, {
     name: "Production",
     appKey: process.env.PRODUCTION_OBSERVE_APP_KEY,
     appSecret: process.env.PRODUCTION_OBSERVE_APP_SECRET,

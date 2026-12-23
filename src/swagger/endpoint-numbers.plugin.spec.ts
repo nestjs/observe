@@ -1,9 +1,13 @@
 import { runInNewContext } from "node:vm";
-import { describe, expect, it, vi } from "vitest";
+import ts from "typescript";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ENDPOINT_NUMBERS_CSS } from "./endpoint-numbers.css.js";
 import {
   DownloadUrl,
   EndpointNumbersPlugin,
+  namedFunction,
 } from "./endpoint-numbers.plugin.js";
+import { forPage } from "./page-function.util.js";
 
 interface Element {
   type: unknown;
@@ -81,20 +85,23 @@ const classed = (element: unknown, className: string) =>
       .includes(className),
   );
 
+const typed = (element: unknown, type: string) =>
+  all(element).filter((each) => each.type === type);
+
 const Original = () => null;
 
 const LIST = {
   hours: 24,
-  prefix: "/api",
+  documents: ["-json", "-yaml"],
   endpoints: {
-    "GET /orders/{}": { calls: 28_800, failed: 0, average: 40.4, p95: 95.5 },
+    "GET /orders/{id}": { calls: 28_800, failed: 0, average: 40.4, p95: 95.5 },
     "POST /orders": { calls: 240, failed: 24, average: 700, p95: 1840 },
-    "GET /api/health": { calls: 12, failed: 0, average: 0.4, p95: 0.6 },
-    "GET /api": { calls: 48, failed: 0, average: 1, p95: 2 },
+    "COPY /orders": { calls: 12, failed: 0, average: 0.4, p95: 0.6 },
   },
 };
 const DETAILS = {
   url: "https://observe.example/orders",
+  from: "2026-12-22T12:00:00.000Z",
   series: [
     { calls: 10, failed: 0 },
     { calls: 1200, failed: 4 },
@@ -103,13 +110,21 @@ const DETAILS = {
   counted: 2000,
 };
 
+/** What a page has besides the plugins, as far as they use it. */
+function browserOn(address: string, fetch?: unknown) {
+  const { pathname, href } = new URL(address, "https://shop.example");
+  return { location: { pathname, href }, URL, fetch };
+}
+
 /**
  * The plugin as the page gets it: its text alone, in a place with nothing of
  * this module, nor of Node.
  */
 function openPage(
-  pathname = "/docs",
+  address = "/docs",
   answers: Record<string, unknown> = { list: LIST, details: DETAILS },
+  /** Of the document on it. The one written into the page has none. */
+  documentAddress = () => "",
 ) {
   const fetch = vi.fn(async (url: string) => {
     const answer = url.includes("?endpoint=") ? answers.details : answers.list;
@@ -118,29 +133,37 @@ function openPage(
     }
     return { ok: answer !== undefined, json: async () => answer };
   });
-  const plugin = runInNewContext(`(${EndpointNumbersPlugin.toString()})`, {
-    location: { pathname },
-    fetch,
-  });
+  const plugin = runInNewContext(
+    `(${String(forPage(EndpointNumbersPlugin))})`,
+    browserOn(address, fetch),
+  );
   const { wrapComponents } = plugin();
-  const render = (name: string, props: unknown) => {
+  /** A component on the page. Each call has it as it is by then. */
+  const mount = (name: string, props: unknown) => {
     const { React, settle } = createReact();
-    return settle(wrapComponents[name](Original, { React }), props);
+    const component = wrapComponents[name](Original, {
+      React,
+      specSelectors: { url: documentAddress },
+    });
+    return () => settle(component, props);
   };
+  const mountResponses = (method: string, path: string, documented: string[]) =>
+    mount("responses", {
+      method,
+      path,
+      responses: { keySeq: () => ({ toJS: () => documented }) },
+    });
   return {
     fetch,
+    mountResponses,
     row: (method: string, path: string) =>
-      render("OperationSummaryPath", {
+      mount("OperationSummaryPath", {
         operationProps: new Map(Object.entries({ method, path })),
-      }),
+      })(),
     open: (method: string, path: string) =>
-      render("parameters", { pathMethod: [path, method] }),
+      mount("parameters", { pathMethod: [path, method] })(),
     responses: (method: string, path: string, documented: string[]) =>
-      render("responses", {
-        method,
-        path,
-        responses: { keySeq: () => ({ toJS: () => documented }) },
-      }),
+      mountResponses(method, path, documented)(),
   };
 }
 
@@ -169,15 +192,12 @@ describe("the numbers on a Swagger page", () => {
       "10/h",
     ]);
     expect(classed(placed, "observe-bad")).toHaveLength(2);
-  });
 
-  it("are found for a document without the prefix every route has", async () => {
-    const page = openPage();
-    const numbersOf = async (path: string) =>
-      classed(await page.row("get", path), "observe-numbers").map(text);
-
-    expect(await numbersOf("/health")).toEqual(["P95 <1 ms0% failing<1/h"]);
-    expect(await numbersOf("/")).toEqual(["P95 2 ms0% failing2/h"]);
+    // A document writes the methods outside of the usual ones as it likes.
+    const copied = await page.row("Copy", "/orders");
+    expect(classed(copied, "observe-numbers").map(text)).toEqual([
+      "P95 <1 ms0% failing<1/h",
+    ]);
   });
 
   it("leave an endpoint nothing is known of as it is", async () => {
@@ -202,13 +222,12 @@ describe("the numbers on a Swagger page", () => {
     const element = await page.open("post", "/orders");
 
     const [panel] = classed(element, "observe-panel");
-    const title = all(panel).find(({ type }) => type === "h4");
-    const link = all(panel).find(({ type }) => type === "a");
+    const [title] = typed(panel, "h4");
+    const [link] = typed(panel, "a");
     expect(text(title)).toBe("Last 24 hours");
-    expect(link?.props).toMatchObject({ href: DETAILS.url });
+    expect(link.props).toMatchObject({ href: DETAILS.url });
     expect(
-      all(panel)
-        .filter(({ type }) => type === "div")
+      typed(panel, "div")
         .map(({ children }) => children.map(text))
         .filter(([name]) =>
           ["P95", "Average", "Failing", "Calls"].includes(name),
@@ -219,14 +238,62 @@ describe("the numbers on a Swagger page", () => {
       ["Failing", "10.0%"],
       ["Calls", "240"],
     ]);
-    expect(
-      all(panel)
-        .filter(({ type }) => type === "title")
-        .map((each) => text(each).replace(/^\d\d/, "")),
-    ).toEqual([":00: 10 calls", ":00: 1,200 calls, 4 failed"]);
     expect(page.fetch).toHaveBeenLastCalledWith(
       "/docs/observe-numbers.json?endpoint=POST%20%2Forders",
     );
+  });
+
+  describe("hour by hour", () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    const labels = async (details: unknown) =>
+      typed(
+        await openPage("/docs", { list: LIST, details }).open(
+          "post",
+          "/orders",
+        ),
+        "title",
+      ).map(text);
+
+    it.each([
+      ["UTC", 0, ["12:00: 10 calls", "13:00: 1,200 calls, 4 failed"]],
+      // The clocks there are half an hour off.
+      [
+        "Asia/Kolkata",
+        -330,
+        ["17:30: 10 calls", "18:30: 1,200 calls, 4 failed"],
+      ],
+    ])("say when each one was: in %s", async (zone, offset, hours) => {
+      vi.stubEnv("TZ", zone);
+      expect(new Date(0).getTimezoneOffset()).toBe(offset);
+
+      expect(await labels(DETAILS)).toEqual(hours);
+    });
+
+    it.each([undefined, "yesterday"])(
+      "say nothing when that is not known: %s",
+      async (from) => {
+        expect(await labels({ ...DETAILS, from })).toEqual([]);
+      },
+    );
+
+    it("have their size and colours where the page allows no styles", async () => {
+      const [chart] = typed(await openPage().open("post", "/orders"), "svg");
+
+      expect(chart.props).toMatchObject({ width: "100%", height: 48 });
+      expect(
+        typed(chart, "rect").map(({ props }) => [
+          props["fill"],
+          props["fillOpacity"],
+        ]),
+      ).toEqual([
+        ["currentColor", 0],
+        ["currentColor", 0.4],
+        ["currentColor", 0],
+        ["currentColor", 0.4],
+        ["#c4243d", 1],
+      ]);
+    });
   });
 
   it("say whose they are, when they have a name", async () => {
@@ -235,9 +302,7 @@ describe("the numbers on a Swagger page", () => {
       details: DETAILS,
     });
 
-    const title = all(await page.open("post", "/orders")).find(
-      ({ type }) => type === "h4",
-    );
+    const [title] = typed(await page.open("post", "/orders"), "h4");
     expect(text(title)).toBe("Production, last 24 hours");
   });
 
@@ -284,6 +349,65 @@ describe("the numbers on a Swagger page", () => {
     expect(page.fetch).toHaveBeenCalledExactlyOnceWith(address);
   });
 
+  describe("on a page that offers several documents", () => {
+    const OPENAPI = ["/../openapi.json", "/../openapi.yaml"];
+
+    it.each<[string, string, string[]]>([
+      ["/docs-json", "/docs", LIST.documents],
+      ["docs-json", "/docs", LIST.documents],
+      ["./docs-yaml?v=2", "/docs/../docs#/orders", LIST.documents],
+      ["https://shop.example/docs-json", "/docs/index.html", LIST.documents],
+      ["/-json", "/", ["/-json", "/-yaml"]],
+      ["/openapi.json", "/docs/", OPENAPI],
+      // Behind a proxy that puts a path before everything.
+      ["/shop/docs-json", "/shop/docs", LIST.documents],
+      ["/shop/openapi.yaml", "/shop/docs", OPENAPI],
+    ])(
+      "are on the application's own: %s of %s",
+      async (address, page, documents) => {
+        const { row } = openPage(
+          page,
+          { list: { ...LIST, documents } },
+          () => address,
+        );
+
+        expect(
+          classed(await row("post", "/orders"), "observe-numbers"),
+        ).toHaveLength(1);
+      },
+    );
+
+    it.each([
+      "https://stock.example/docs-json",
+      "/stock/docs-json",
+      "/docs-json/v2",
+      // Typed into the page's own field, half way.
+      "https://",
+    ])("are not on another service's: %s", async (address) => {
+      const page = openPage("/docs", undefined, () => address);
+
+      for (const element of [
+        await page.row("post", "/orders"),
+        await page.open("post", "/orders"),
+        await page.responses("post", "/orders", ["201"]),
+      ]) {
+        expect(element.children.filter(Boolean)).toHaveLength(1);
+      }
+      expect(page.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("go when another one takes its place", async () => {
+      let address = "/docs-json";
+      const page = openPage("/docs", undefined, () => address);
+      const responses = page.mountResponses("post", "/orders", ["200"]);
+      expect(classed(await responses(), "observe-others")).toHaveLength(1);
+
+      address = "https://stock.example/docs-json";
+
+      expect(classed(await responses(), "observe-others")).toHaveLength(0);
+    });
+  });
+
   it.each([
     ["cannot be read", new Error("offline")],
     ["are refused", undefined],
@@ -305,16 +429,94 @@ describe("the numbers on a Swagger page", () => {
     const element = await page.open("post", "/orders");
 
     expect(classed(element, "observe-panel")).toHaveLength(1);
-    expect(
-      all(element).filter(({ type }) => type === "svg" || type === "a"),
-    ).toEqual([]);
+    expect([...typed(element, "svg"), ...typed(element, "a")]).toEqual([]);
   });
 });
 
 it("the plugin the page has without any is handed over by name", () => {
-  const plugin = runInNewContext(`(${DownloadUrl.toString()})()`, {
+  const plugin = runInNewContext(`(${String(forPage(DownloadUrl))})()`, {
     SwaggerUIBundle: { plugins: { DownloadUrl: "the page's own" } },
   });
 
   expect(plugin).toBe("the page's own");
 });
+
+it("what goes into the page survives the way it is put there", () => {
+  // Up to @nestjs/swagger 12.0.1, as what `replace` puts in a pattern's
+  // place, where `$&` and the like say something else than themselves.
+  for (const each of [
+    DownloadUrl,
+    EndpointNumbersPlugin,
+    ENDPOINT_NUMBERS_CSS,
+  ]) {
+    expect("<% options %>".replace("<% options %>", String(each))).toBe(
+      String(each),
+    );
+  }
+});
+
+/**
+ * What esbuild's `keepNames` makes of a function's text: whatever function
+ * takes the name of a variable or a property in it goes through a helper of
+ * the bundle, which a minifier gives another name. Vite no longer brings
+ * esbuild along to do it here.
+ */
+function keepingNames(written: () => unknown, helper: string): string {
+  const file = ts.createSourceFile(
+    "text.js",
+    written.toString(),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  const { transformed } = ts.transform(file, [
+    (context) => (root) => {
+      const visit = (node: ts.Node): ts.Node => {
+        const visited = ts.visitEachChild(node, visit, context);
+        const { parent } = node;
+        return ts.isArrowFunction(node) &&
+          (ts.isVariableDeclaration(parent) || ts.isPropertyAssignment(parent))
+          ? ts.factory.createCallExpression(
+              ts.factory.createIdentifier(helper),
+              undefined,
+              [
+                visited as ts.Expression,
+                ts.factory.createStringLiteral(parent.name.getText()),
+              ],
+            )
+          : visited;
+      };
+      return ts.visitEachChild(root, visit, context);
+    },
+  ]);
+  return ts.createPrinter().printFile(transformed[0]);
+}
+
+describe.each(["__name", "a", "$"])(
+  "built with esbuild's keepNames, whose helper is %s",
+  (helper) => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it("the numbers are on the page all the same", async () => {
+      for (const each of [DownloadUrl, EndpointNumbersPlugin, namedFunction]) {
+        vi.spyOn(each as { toString(): string }, "toString").mockReturnValue(
+          keepingNames(each, helper),
+        );
+      }
+      expect(() =>
+        runInNewContext(
+          `(${EndpointNumbersPlugin.toString()})()`,
+          browserOn("/docs"),
+        ),
+      ).toThrow(`${helper} is not defined`);
+
+      const page = openPage();
+
+      expect(
+        classed(await page.row("post", "/orders"), "observe-numbers"),
+      ).toHaveLength(1);
+      expect(
+        classed(await page.open("post", "/orders"), "observe-panel"),
+      ).toHaveLength(1);
+    });
+  },
+);
