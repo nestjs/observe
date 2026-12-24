@@ -585,6 +585,41 @@ Declarations are checked when the application starts, and whatever fails is logg
 
 SLOs need a plan that has them - Scale or Enterprise. On any other plan, declarations are sent and ignored. The [documentation](https://www.observe.nestjs.com/documentation/sdk#declaring-objectives-in-code) has the rest.
 
+## Production numbers on the Swagger page
+
+`observeSwagger()` puts what each endpoint did in the last 24 hours on the page `@nestjs/swagger` serves: its P95, how much of it failed and how often it was called. An endpoint you open also shows the day hour by hour, and lists the status codes below 500 it answered with that its documentation leaves out.
+
+```ts
+import { observeSwagger } from "@nestjs/observe";
+
+const document = SwaggerModule.createDocument(app, config);
+SwaggerModule.setup(
+  "docs",
+  app,
+  document,
+  observeSwagger("docs", app, document),
+);
+```
+
+It takes the same path, application and document as `SwaggerModule.setup()`. The page's own options, if it has any, go in fourth: `observeSwagger("docs", app, document, { customSiteTitle: "Orders" })`.
+
+The application reads the numbers with its API key, and a key only sends telemetry until you allow more: in the project's **API keys**, open the key's menu and choose **Allow reading endpoint numbers**. Until then the page stays as it was, and the log says why.
+
+- **Whoever can open the page can read the numbers.** They are served beside it, as `docs/observe-numbers.json`. What keeps others from `/docs/*` keeps them from the numbers too, wherever it is registered, as long as that is before `SwaggerModule.setup()` is called.
+- **Only the endpoints in the document have numbers.** A route you hide with `@ApiExcludeEndpoint()` isn't served, nor is the address of a request no route answered. On a page that offers several documents, the numbers are on this application's own.
+- **A page served locally can show production.** Pass that application's key as the fifth argument, with the name to show above the numbers. It works with `enabled: false` too, and in an application without `ObserveModule`.
+
+  ```ts
+  observeSwagger("docs", app, document, undefined, {
+    name: "Production",
+    appKey: process.env.PRODUCTION_OBSERVE_APP_KEY,
+    appSecret: process.env.PRODUCTION_OBSERVE_APP_SECRET,
+  });
+  ```
+
+- **It asks only while someone reads the page**, at most every five minutes for the list, and not as part of a trace. When NestJS Observe can't be reached, the page shows no numbers and is otherwise as it was.
+- **Red** marks a P95 of 1 s or more, and 5% or more of the calls failing. A call has failed when it was answered with a 5xx.
+
 ## Exporting to OpenTelemetry
 
 With `openTelemetry: true`, `otlp` exports the traces the agent records as OpenTelemetry spans, over OTLP/HTTP, to a receiver of your own - an OpenTelemetry Collector, Jaeger, Grafana Tempo, Honeycomb, Datadog's agent, or any vendor that takes OTLP. A request that arrived with a `traceparent` goes under the caller's span, and each call it makes is the parent of what the service it calls exports, so the Nest service's spans land in the same trace, in the same waterfall, as the rest of your system.

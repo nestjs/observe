@@ -69,6 +69,7 @@ import { fitToLength } from "./utils/fit-to-length.util.js";
 import { inferServiceVersion } from "./utils/infer-service-version.util.js";
 import { LogRedactor } from "./utils/log-redactor.js";
 import { liveTraceId } from "./utils/operation-state.util.js";
+import { recordOptionsOfApplication } from "./utils/options-of-application.util.js";
 
 /**
  * All three async providers are optional on the options type, but one of them
@@ -301,7 +302,9 @@ export function createObserveModule<Store extends Record<string, unknown>>(
       readonly asyncLocalStorage: AsyncLocalStorage<Map<KeyOf<Store>, any>>,
       @Inject(OBSERVE_OPTIONS)
       readonly options: ObserveModuleOptionsWithDefaults,
-    ) {}
+    ) {
+      recordOptionsOfApplication(httpAdapterHost, options);
+    }
 
     static forRoot(observeOpts: ObserveOptions): DynamicModule {
       // Options that turn model calls off give `fetch` back now, before the
