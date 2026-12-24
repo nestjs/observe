@@ -325,6 +325,63 @@ async function bootstrap() {
     expect(read("src/main.ts")).toContain(expected);
   });
 
+  it.each([
+    [
+      "options kept in a variable",
+      "const options: NestApplicationOptions = { bufferLogs: true };",
+      "AppModule, options",
+      "AppModule, { ...options, instrument: ObserveInstrument }",
+    ],
+    [
+      "options given a type",
+      "",
+      "AppModule, { cors: true } as NestApplicationOptions",
+      "AppModule, { cors: true, instrument: ObserveInstrument } as NestApplicationOptions",
+    ],
+    [
+      "options known by their type",
+      "const settings: NestApplicationOptions = load();",
+      "AppModule, settings",
+      "AppModule, { ...settings, instrument: ObserveInstrument }",
+    ],
+    [
+      "imported options",
+      "",
+      "AppModule, appOptions",
+      "AppModule, { ...appOptions, instrument: ObserveInstrument }",
+    ],
+    [
+      "options after an adapter",
+      "",
+      "AppModule, new FastifyAdapter(), getOptions()",
+      "AppModule, new FastifyAdapter(), { ...getOptions(), instrument: ObserveInstrument }",
+    ],
+    [
+      "an adapter kept in a variable",
+      "const http = new FastifyAdapter();",
+      "AppModule, http",
+      "AppModule, http, {\n    instrument: ObserveInstrument,\n  }",
+    ],
+    [
+      "an adapter made from options",
+      "const options = {};",
+      "AppModule, createFastify(options)",
+      "AppModule, createFastify(options), {\n    instrument: ObserveInstrument,\n  }",
+    ],
+  ])("passes the instrument with %s", (_, declaration, args, expected) => {
+    write("src/app.module.ts", NEST_NEW_MODULE);
+    write(
+      "src/main.ts",
+      NEST_NEW_MAIN.replace("create(AppModule)", `create(${args})`).replace(
+        "async function",
+        `${declaration}\nasync function`,
+      ),
+    );
+
+    expect(wire().kind).toBe("wired");
+    expect(read("src/main.ts")).toContain(`NestFactory.create(${expected})`);
+  });
+
   it("imports the instrument on a line of its own beside a default import", () => {
     write(
       "src/app.module.ts",
@@ -363,6 +420,18 @@ async function bootstrap() {
       NEST_NEW_MAIN.replace(
         "NestFactory.create(AppModule)",
         "NestFactory.create(AppModule, { instrument })",
+      ),
+      /already has an instrument option/,
+    ],
+    [
+      "options in a variable already set an instrument",
+      NEST_NEW_MODULE,
+      NEST_NEW_MAIN.replace(
+        "create(AppModule)",
+        "create(AppModule, options)",
+      ).replace(
+        "async function",
+        "const options = { instrument };\nasync function",
       ),
       /already has an instrument option/,
     ],
