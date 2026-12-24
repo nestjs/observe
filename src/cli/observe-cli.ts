@@ -5,6 +5,7 @@ import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { link } from "./link.js";
 import { openUrl } from "./open-url.js";
+import { spawnCommand } from "./package-manager.js";
 import { loadTypeScript } from "./project-setup.js";
 
 const { version } = createRequire(import.meta.url)("../../package.json") as {
@@ -58,19 +59,11 @@ async function main(argv: string[]): Promise<number> {
   );
 }
 
-/**
- * Runs the package manager with the terminal attached. On Windows through the
- * shell, which is what finds `npm.cmd`; there `^` is cmd.exe's escape
- * character, so each argument is quoted.
- */
+/** Runs the package manager with the terminal attached. */
 function run(command: string, args: string[], cwd: string): Promise<number> {
-  const windows = process.platform === "win32";
+  const [file, fileArgs, shell] = spawnCommand(command, args, process.platform);
   return new Promise((done) => {
-    const child = spawn(
-      command,
-      windows ? args.map((arg) => `"${arg}"`) : args,
-      { cwd, stdio: "inherit", shell: windows },
-    );
+    const child = spawn(file, fileArgs, { cwd, stdio: "inherit", shell });
     child.on("error", () => done(-1));
     child.on("close", (code) => done(code ?? -1));
   });
