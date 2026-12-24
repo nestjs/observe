@@ -1,6 +1,10 @@
 import { readFileSync, realpathSync } from "fs";
 import { resolve, sep } from "path";
 import { fileURLToPath } from "url";
+import {
+  BUNDLED_SOURCE_PREFIX,
+  ownBundledFile,
+} from "./bundled-source.util.js";
 import { resolveOriginalPosition } from "./source-map-resolver.util.js";
 
 /**
@@ -297,15 +301,15 @@ function ownCopy(text: string): string {
 /**
  * A frame's file as a path. V8 names an ES module's file by its URL -
  * `at run (file:///app/dist/main.js:3:9)` - which is the same file as the
- * path a CommonJS frame carries. `undefined` for a URL that names no local
- * file.
+ * path a CommonJS frame carries. A bundled build's frames name the source by
+ * a URL too. `undefined` for a URL that names no local file.
  */
 function toFilePath(file: string): string | undefined {
-  if (!file.startsWith("file://")) {
-    return file;
-  }
   try {
-    return fileURLToPath(file);
+    if (file.startsWith(BUNDLED_SOURCE_PREFIX)) {
+      return ownBundledFile(file);
+    }
+    return file.startsWith("file://") ? fileURLToPath(file) : file;
   } catch {
     return undefined;
   }
@@ -335,7 +339,7 @@ function parseFrames(
     }
 
     // Only absolute paths can be read back off disk. Anything else (an eval
-    // frame, a bundled virtual path) has no file to open.
+    // frame, a bundler's runtime) has no file to open.
     if (!file.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(file)) {
       continue;
     }

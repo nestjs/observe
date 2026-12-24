@@ -1,7 +1,14 @@
 import { UnauthorizedException } from "@nestjs/common";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "fs";
 import { tmpdir } from "os";
-import { basename, join, relative } from "path";
+import { basename, dirname, join, relative } from "path";
 import { pathToFileURL } from "url";
 import { setFlagsFromString } from "v8";
 import { runInNewContext } from "vm";
@@ -21,6 +28,7 @@ describe("collectCodeFrames with source maps", () => {
   let inside: string;
   // Outside it: where a map must not be able to reach.
   let outside: string;
+  let bundles = 0;
 
   beforeAll(() => {
     inside = mkdtempSync(join(process.cwd(), ".tmp-source-context-"));
@@ -74,6 +82,51 @@ describe("collectCodeFrames with source maps", () => {
     expect(frames).toHaveLength(1);
     expect(basename(frames![0].file)).toBe("main.ts");
     expect(frames![0].lines[0]).toBe("const x = 1;");
+  });
+
+  it.each([
+    ["a package", "webpack://app/./src/main.ts"],
+    ["a scoped package", "webpack://@acme/app/./src/main.ts"],
+    ["a package with no name", "webpack:///./src/main.ts"],
+    ["two modules with one name", "webpack://app/./src/main.ts?1f2e"],
+  ])("names a bundled source from the project root for %s", (_, source) => {
+    const compiled = compile(`bundled-${bundles++}`, source, [
+      "const embedded = true;\n",
+    ]);
+
+    const frames = collectCodeFrames(stackAt(compiled), { sourceMaps: true });
+
+    expect(frames).toHaveLength(1);
+    expect(frames![0].file).toBe(join(process.cwd(), "src/main.ts"));
+    expect(frames![0].lines[0]).toBe("const embedded = true;");
+  });
+
+  it("names a bundled source that lives above the project root", () => {
+    const compiled = compile(
+      "bundled-above",
+      "webpack://app/../../packages/shared/src/money.ts",
+      ["const embedded = true;\n"],
+    );
+
+    const frames = collectCodeFrames(stackAt(compiled), { sourceMaps: true });
+
+    expect(frames![0].file).toBe(
+      join(process.cwd(), "../../packages/shared/src/money.ts"),
+    );
+  });
+
+  it("reads a bundled source from disk when the map does not embed it", () => {
+    const source = join(inside, "on-disk.ts");
+    writeFileSync(source, "const onDisk = true;\n");
+    const compiled = compile(
+      "bundled-on-disk",
+      `webpack://app/./${basename(inside)}/on-disk.ts`,
+    );
+
+    const frames = collectCodeFrames(stackAt(compiled), { sourceMaps: true });
+
+    expect(frames![0].file).toBe(source);
+    expect(frames![0].lines[0]).toBe("const onDisk = true;");
   });
 
   it("refuses to read a mapped source outside the working directory", () => {
@@ -477,5 +530,89 @@ describe("collectCodeFrames on a stack with an untrusted message", () => {
     });
 
     expect(frames).toBeUndefined();
+  });
+});
+
+/**
+ * With `--enable-source-maps`, Node writes the names of the source map into
+ * the stack: `at run (webpack://app/src/main.ts:2:7)` for a bundled build.
+ */
+describe("collectCodeFrames on the frames of a bundled build", () => {
+  let parent: string;
+  let root: string;
+
+  /** Makes an application with this package.json the working directory. */
+  const runIn = (manifest: object | undefined) => {
+    parent = mkdtempSync(join(realpathSync(tmpdir()), "observe-bundled-"));
+    root = join(parent, "app");
+    vi.spyOn(process, "cwd").mockReturnValue(root);
+    if (manifest) {
+      write("package.json", JSON.stringify(manifest));
+    }
+    write("src/main.ts", "const main = 1;\n");
+  };
+
+  const write = (path: string, text: string) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  };
+
+  const framesAt = (url: string) =>
+    collectCodeFrames(`Error: boom\n    at run (${url}:1:1)`);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(parent, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["app", "webpack://app/src/main.ts"],
+    // Node drops the `@`.
+    ["@acme/app", "webpack://acme/app/src/main.ts"],
+    ["app", "webpack://app/src/main.ts?1f2e"],
+  ])("reads the source of %s at %s", (name, url) => {
+    runIn({ name });
+
+    const frames = framesAt(url);
+
+    expect(frames).toHaveLength(1);
+    expect(frames![0].file).toBe(join(root, "src/main.ts"));
+    expect(frames![0].lines[0]).toBe("const main = 1;");
+  });
+
+  it("reads a source whose path Node escaped", () => {
+    runIn({ name: "app" });
+    write("my app/main.ts", "const spaced = 1;\n");
+
+    const frames = framesAt("webpack://app/my%20app/main.ts");
+
+    expect(frames![0].file).toBe(join(root, "my app/main.ts"));
+  });
+
+  it.each([
+    ["a dependency that ships as a bundle", "webpack://pdf.js/src/main.ts"],
+    ["a dependency with no name", "webpack:///src/main.ts"],
+    ["a package beside the application", "webpack://app/shared/src/main.ts"],
+    ["a bundled dependency", "webpack://app/node_modules/lib/index.js"],
+    ["a file the runtime cannot execute", "webpack://app/secret.env"],
+    ["a path out of the application", "webpack://app/..%2Fsecret.ts"],
+    ["a badly escaped path", "webpack://app/%E0%A4%A.ts"],
+  ])("reads nothing for %s", (_, url) => {
+    runIn({ name: "app" });
+    write("node_modules/lib/index.js", "lib;\n");
+    write("secret.env", "TOP SECRET\n");
+    write("../secret.ts", "TOP SECRET\n");
+
+    expect(framesAt(url)).toBeUndefined();
+  });
+
+  it.each([
+    ["no package.json", undefined],
+    ["a package.json with no name", { private: true }],
+  ])("reads nothing with %s to tell its own sources by", (_, manifest) => {
+    runIn(manifest);
+
+    expect(framesAt("webpack:///src/main.ts")).toBeUndefined();
+    expect(framesAt("webpack://undefined/src/main.ts")).toBeUndefined();
   });
 });
