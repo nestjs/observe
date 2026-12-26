@@ -1,4 +1,8 @@
-import { loadAsResolvedBy, loadOptionalPeer } from "./optional-peer.util.js";
+import {
+  canLookUpPeers,
+  loadAsResolvedBy,
+  loadOptionalPeer,
+} from "./optional-peer.util.js";
 
 describe("loadOptionalPeer", () => {
   it("reports a package that is not installed", () => {
@@ -39,6 +43,36 @@ describe("loadOptionalPeer", () => {
     expect(result.installed).toBe(true);
     expect(result.installed && result.module).toBeUndefined();
     expect(result.installed && result.error).toBeDefined();
+  });
+});
+
+describe("canLookUpPeers", () => {
+  afterEach(() => {
+    vi.doUnmock("module");
+    vi.resetModules();
+  });
+
+  it("answers true where packages resolve", () => {
+    expect(canLookUpPeers()).toBe(true);
+  });
+
+  it("answers false where every lookup throws, as in an rspack bundle", async () => {
+    // What rspack leaves of `createRequire(import.meta.url)`: a function that
+    // throws for any name, and a `resolve` that is the same function.
+    const stub = (name: string) => {
+      throw Object.assign(new Error(`Cannot find module '${name}'`), {
+        code: "MODULE_NOT_FOUND",
+      });
+    };
+    vi.resetModules();
+    vi.doMock("module", () => ({
+      createRequire: () => Object.assign(stub, { resolve: stub }),
+    }));
+    const bundled = await import("./optional-peer.util.js");
+
+    expect(bundled.canLookUpPeers()).toBe(false);
+    // The answer the integrations get, for a package that is installed here.
+    expect(bundled.loadOptionalPeer("rxjs")).toEqual({ installed: false });
   });
 });
 

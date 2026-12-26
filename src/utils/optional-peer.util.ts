@@ -70,6 +70,23 @@ export function loadOptionalPeer<T>(
 }
 
 /**
+ * Whether `loadOptionalPeer` can find packages at all in this process.
+ *
+ * `@nestjs/core` is a required peer, so it is always there: not finding it
+ * means the lookup is broken, not that the package is missing. That is what a
+ * bundle does. Rspack replaces the `createRequire` above with a stub that
+ * throws for every name, whether or not `node_modules` is deployed, and every
+ * optional peer then reads as "not installed", the ones in the bundle too.
+ *
+ * Asked through `loadOptionalPeer` rather than with a `require.resolve` of its
+ * own: a bundler can answer one that spells the name out at build time, which
+ * would say nothing about the lookups that pass it in a variable.
+ */
+export function canLookUpPeers(): boolean {
+  return loadOptionalPeer("@nestjs/core").installed;
+}
+
+/**
  * Turns a deep specifier such as `@nestjs/schedule/dist/schedule.explorer.js`
  * into an absolute path inside the installed package, so an `exports` map
  * that hides the subpath is bypassed. Returns `undefined` when the specifier
