@@ -685,6 +685,8 @@ Protocol integrations are only loaded when you use them, and their packages are 
 - `@nestjs/websockets` - WebSocket gateway instrumentation (`ws` and socket.io adapters)
 - `@nestjs/schedule` - scheduled job (`@Cron`, `@Interval`, `@Timeout`) instrumentation
 
+These packages, and the database drivers, are looked up while the app runs, which a bundle that contains its dependencies (`nest build --bundle-dependencies`) prevents. Requests are still recorded there, but database queries, jobs, WebSocket messages and RPC calls are not, and GraphQL resolvers that use private members (`#field`) throw. The agent logs a warning at startup when that is the case.
+
 ## Test
 
 ```bash
