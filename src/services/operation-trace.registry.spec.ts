@@ -753,6 +753,37 @@ describe("OperationTraceRegistry", () => {
       expect(root.error!.stack).toContain("at Svc.root (/app/svc.ts:1:1)");
     });
 
+    it("redacts a list of cookies quoted in an error", async () => {
+      startRequest("e-cookies");
+      const spanId = registry.internalStartTraceStep(
+        "e-cookies",
+        "Svc",
+        "root",
+        undefined,
+      );
+      const headers = { "set-cookie": ["sid=s3cr3t; Path=/", "theme=s3cr3t"] };
+      registry.internalEndTraceStep(
+        "e-cookies",
+        spanId,
+        "Svc",
+        "root",
+        spanId,
+        new Error(`upstream refused: ${JSON.stringify(headers)}`),
+      );
+      registry.endTrace("e-cookies");
+
+      const snapshot = await registry.pluckSnapshot("e-cookies");
+      const root = snapshot!.traces[0] as {
+        error?: { message: string; stack?: string };
+      };
+
+      expect(root.error!.message).toBe(
+        'upstream refused: {"set-cookie":[REDACTED]}',
+      );
+      expect(root.error!.stack).toContain("\n    at ");
+      expect(JSON.stringify(snapshot)).not.toContain("s3cr3t");
+    });
+
     it("ships the stack without fixing the message in it", async () => {
       startRequest("e-live");
       const spanId = registry.internalStartTraceStep(
