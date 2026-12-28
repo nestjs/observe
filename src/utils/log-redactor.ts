@@ -3,6 +3,7 @@ import { stripAnsi } from "./log-line.parser.js";
 import { isUrlOnlySensitiveKey, toGlobalRegExp } from "./redact-url-query.js";
 import {
   createSensitiveKeyMatcher,
+  normaliseKey,
   SensitiveKeyMatcher,
 } from "./sensitive-keys.js";
 import { WEBHOOK_SECRETS } from "./webhook-secrets.js";
@@ -190,9 +191,30 @@ function isBase64Char(code: number): boolean {
  * so each name is tried once, from its first character; a bracket is not part
  * of the name's own run, so `[token=x]` is a name after a bracket. The `--`
  * of a command's option is not part of it either: `--password=x`.
+ *
+ * Of a name written with spaces - `"Api Key": "x"`, `session id: x` - this is
+ * the last word, which may be a number (`"Password 2"`). The words before it
+ * are read back from there, by `quotedNameStart` and `spacedNameStart`.
  */
 const KEY_CANDIDATE =
-  /(?:(?<![\w$.-])|(?<=(?<![\w$.-])--))((?:\\?["'])?)([A-Za-z_$][\w$.-]*(?:\[[\w$.-]*\])*)((?:\\?["'])?)[ \t]*(:=|=>|:|=(?!=))[ \t]*/g;
+  /(?:(?<![\w$.-])|(?<=(?<![\w$.-])--))((?:\\?["'])?)((?:[A-Za-z_$]|(?<=[ \t])\d)[\w$.-]*(?:\[[\w$.-]*\])*)((?:\\?["'])?)[ \t]*(:=|=>|:|=(?!=))[ \t]*/g;
+
+/**
+ * How far back the words of a name written with spaces are looked for. Bounds
+ * the look-back, so a line of nothing but words is still read in linear time.
+ */
+const SPACED_NAME_REACH = 64;
+
+/**
+ * What may follow a word that is a credential by itself and still leave a name
+ * for one: `password confirmation: x`, `secret value: x`, `secret key: x`.
+ *
+ * A closed list, where the shared matcher takes any word, because without
+ * quotes a sentence reads the same as a name: `invalid password for user: bob`
+ * and `password length: 8` say what went wrong, and hold no secret.
+ */
+const CREDENTIAL_NAME_ENDING =
+  /^(?:key|value|hash|confirm|confirmation|again|repeat)$/i;
 
 /**
  * What every name the shared matcher calls sensitive contains, written
@@ -243,6 +265,12 @@ const SCHEME_WORD = /^(?:bearer|basic|token)$/i;
  * to what a recorded URL is, too: `?key=`, `&sig=`, `?code=` and `&state=`
  * are masked there and nowhere else, so `code=42 state=open` in prose stays.
  *
+ * A name written with spaces is read whole where its quotes show where it
+ * starts, and held to the matcher like any other. Without quotes only the
+ * words that make a credential's name are taken (see `spacedNameStart`), and
+ * in source only inside a string or a comment: in code, `private key = "x"`
+ * declares a field called `key`.
+ *
  * `literalValuesOnly` is the variant for source code, where the text either
  * side of a `:` or `=` is mostly identifiers: `const token = await sign(user)`
  * assigns no secret, and masking `await` would shred every frame that mentions
@@ -255,9 +283,12 @@ const SCHEME_WORD = /^(?:bearer|basic|token)$/i;
  */
 function keyValueRule(
   isSensitiveKey: SensitiveKeyMatcher,
-  checkEveryKey: boolean,
+  configuredKeys: ReadonlySet<string>,
   literalValuesOnly: boolean,
 ): ScanRule {
+  // Configured keys are matched exactly and can be anything, so the cheap stem
+  // test in front of the matcher cannot stand in for them.
+  const checkEveryKey = configuredKeys.size > 0;
   const isSensitive = (key: string) => {
     const bare = key.replace(/[-_. [\]]/g, "");
     return (checkEveryKey || KEY_STEMS.test(bare)) && isSensitiveKey(key);
@@ -279,20 +310,45 @@ function keyValueRule(
       let match: RegExpExecArray | null;
       while ((match = candidate.exec(text))) {
         const key = match[2];
-        if (
-          (match[4] === "=>" && !match[3]) ||
-          !(
-            isSensitive(key) ||
-            (isUrlOnlySensitiveKey(key) && isQueryParameter(text, match))
-          )
-        ) {
+        if (match[4] === "=>" && !match[3]) {
           continue;
+        }
+        // In source, where the name sits: in code, or in text.
+        const nameAt = match.index + match[1].length;
+        let quotedStart = -1;
+        let spacedStart = -1;
+        if (
+          !isSensitive(key) &&
+          !(isUrlOnlySensitiveKey(key) && isQueryParameter(text, match))
+        ) {
+          if (match[1]) {
+            continue;
+          }
+          quotedStart = match[3] ? quotedNameStart(text, match) : -1;
+          if (quotedStart !== -1) {
+            if (!isSensitive(text.slice(quotedStart, nameAt + key.length))) {
+              continue;
+            }
+          } else {
+            spacedStart = spacedNameStart(
+              text,
+              match,
+              isSensitive,
+              configuredKeys,
+            );
+            if (spacedStart === -1 || textAt?.(nameAt) === "code") {
+              continue;
+            }
+          }
         }
         const valueStart = match.index + match[0].length;
         // `"token=" + token`: a quote opened before the name and not closed
         // after it means the pair is inside a string, and a value starting
         // with that quote is the string ending, not a value.
-        const enclosing = match[3] ? "" : match[1].replace("\\", "");
+        const opening =
+          spacedStart === -1 ? match[1] : text[spacedStart - 1] ?? "";
+        const enclosing =
+          !match[3] && /["']$/.test(opening) ? opening.replace("\\", "") : "";
         if (
           enclosing &&
           (text[valueStart] === enclosing ||
@@ -301,8 +357,11 @@ function keyValueRule(
           continue;
         }
         const header = HEADER_KEY.test(key.toLowerCase().replace(/[-_]/g, ""));
-        // In source, where the name sits: in code, or in text.
-        const within = textAt?.(match.index + match[1].length);
+        const within = textAt?.(nameAt);
+        // `"no api key: " + reason`: in source the string is known to end here.
+        if (spacedStart !== -1 && within === text[valueStart]) {
+          continue;
+        }
         // A quoted value - `\"x\"` included - is read as in code: a quote
         // there may also be where the string ends (`"a&token=" + t`), but
         // a frame that starts inside a template literal reads its closing
@@ -317,6 +376,11 @@ function keyValueRule(
           first !== "`" &&
           !(first === "\\" && /["']/.test(text[valueStart + 1] ?? ""))
         ) {
+          // `case "private key": return x`: the name was a string of its own,
+          // and what follows it is code.
+          if (quotedStart !== -1 && within === match[3]) {
+            continue;
+          }
           const end = readBareInText(text, valueStart, header);
           if (end !== -1) {
             output += text.slice(copiedTo, valueStart);
@@ -453,6 +517,93 @@ function isQueryParameter(text: string, match: RegExpExecArray): boolean {
   );
 }
 
+/**
+ * Where a quoted name whose last word is `match` starts, right after its
+ * opening quote, or -1 when that is not found: `"Api Key": x`. Not a string
+ * chosen by a `?`: `ok ? "password is set" : "none"`.
+ */
+function quotedNameStart(text: string, match: RegExpExecArray): number {
+  const quote = match[3].at(-1);
+  const from = Math.max(0, match.index - SPACED_NAME_REACH);
+  let start = match.index;
+  while (start > from && /[\w$.\-[\] \t]/.test(text[start - 1])) {
+    start--;
+  }
+  // A blank after it is a string that closed there, not one that opens.
+  if (text[start - 1] !== quote || isBlank(text[start])) {
+    return -1;
+  }
+  let before = start - 2;
+  while (before >= from && (text[before] === "\\" || isBlank(text[before]))) {
+    before--;
+  }
+  return text[before] === "?" ? -1 : start;
+}
+
+/**
+ * Where a credential's name written with spaces and without quotes starts,
+ * its last word being `match`, or -1 when the words before it make no such
+ * name.
+ *
+ * Nothing shows where such a name starts, so the matcher cannot be handed the
+ * words in front as they are: it would take `password for user` for one.
+ * A name is two words the matcher knows only together (`api key`,
+ * `session id`), a credential and one of `CREDENTIAL_NAME_ENDING`, or one the
+ * deployment configured, of any number of words.
+ */
+function spacedNameStart(
+  text: string,
+  match: RegExpExecArray,
+  isSensitive: SensitiveKeyMatcher,
+  configuredKeys: ReadonlySet<string>,
+): number {
+  const key = match[2];
+  const nameEnd = match.index + key.length;
+  const from = Math.max(0, match.index - SPACED_NAME_REACH);
+  let start = match.index;
+  while (start > from && isBlank(text[start - 1])) {
+    let wordEnd = start;
+    while (wordEnd > from && isBlank(text[wordEnd - 1])) {
+      wordEnd--;
+    }
+    // `wrong password. attempts: 3` - a sentence that ended, not a name.
+    if (wordEnd === from || !/\w/.test(text[wordEnd - 1])) {
+      return -1;
+    }
+    let wordStart = wordEnd;
+    while (wordStart > from && /[\w$.-]/.test(text[wordStart - 1])) {
+      wordStart--;
+    }
+    // Cut off by the reach, or the value of the pair before this one:
+    // `scope=private key=orders`.
+    if (
+      (wordStart === from && from > 0) ||
+      (wordStart > 0 && text[wordStart - 1] === match[4])
+    ) {
+      return -1;
+    }
+    const name = text.slice(wordStart, nameEnd);
+    if (
+      configuredKeys.has(normaliseKey(name)) ||
+      (start === match.index &&
+        isSensitive(name) &&
+        (CREDENTIAL_NAME_ENDING.test(key) ||
+          !isSensitive(text.slice(wordStart, wordEnd))))
+    ) {
+      return wordStart;
+    }
+    if (configuredKeys.size === 0) {
+      return -1;
+    }
+    start = wordStart;
+  }
+  return -1;
+}
+
+function isBlank(char: string | undefined): boolean {
+  return char === " " || char === "\t";
+}
+
 /** Where the value starting at `at` ends, or -1 when there is none to mask. */
 function readValue(
   text: string,
@@ -523,7 +674,7 @@ function runUntil(text: string, at: number, stop: RegExp): number {
 
 function skipBlanks(text: string, at: number): number {
   let end = at;
-  while (text[end] === " " || text[end] === "\t") {
+  while (isBlank(text[end])) {
     end++;
   }
   return end;
@@ -625,7 +776,7 @@ function readBracketed(text: string, at: number): number {
 
 function buildDefaultRules(
   isSensitiveKey: SensitiveKeyMatcher,
-  checkEveryKey: boolean,
+  configuredKeys: ReadonlySet<string>,
   literalValuesOnly = false,
 ): CompiledRule[] {
   return [
@@ -673,7 +824,7 @@ function buildDefaultRules(
     },
     // The scheme-prefixed form already masked above collapses here into one
     // `[REDACTED]` under an `Authorization` key, rather than two stacked.
-    keyValueRule(isSensitiveKey, checkEveryKey, literalValuesOnly),
+    keyValueRule(isSensitiveKey, configuredKeys, literalValuesOnly),
     // Bare JWTs - they show up outside any header often enough to matter.
     // A signed one has three parts; an encrypted one (JWE) five, the second
     // of them empty under `alg: dir`.
@@ -845,13 +996,11 @@ export class LogRedactor {
     this.redactCards = options.useDefaultPatterns !== false;
     this.matchesSensitiveKey = createSensitiveKeyMatcher(options.keys);
 
-    // Configured keys are matched exactly and can be anything, so the cheap
-    // stem test in front of the matcher cannot stand in for them.
-    const checkEveryKey = (options.keys ? [...options.keys].length : 0) > 0;
+    const configuredKeys = new Set([...(options.keys ?? [])].map(normaliseKey));
     const defaults =
       options.useDefaultPatterns === false
         ? []
-        : buildDefaultRules(this.matchesSensitiveKey, checkEveryKey);
+        : buildDefaultRules(this.matchesSensitiveKey, configuredKeys);
     const extra: CompiledRule[] = (options.patterns ?? []).map((pattern) => ({
       // Rebuilt with the global flag: a caller-supplied pattern without /g would
       // silently redact only the first occurrence in a line. And rebuilt when
@@ -867,7 +1016,7 @@ export class LogRedactor {
     this.sourceRules = [
       ...(options.useDefaultPatterns === false
         ? []
-        : buildDefaultRules(this.matchesSensitiveKey, checkEveryKey, true)),
+        : buildDefaultRules(this.matchesSensitiveKey, configuredKeys, true)),
       ...extra,
     ];
   }

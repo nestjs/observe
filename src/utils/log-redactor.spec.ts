@@ -225,6 +225,63 @@ describe("LogRedactor", () => {
       },
     );
 
+    it.each([
+      ['{"Api Key":"sk_live_9f3c"}', '{"Api Key":[REDACTED]}'],
+      ["{ 'Session Id': 's%3AQb2x' }", "{ 'Session Id': [REDACTED] }"],
+      ["Map(1) { 'api key' => 'x1' }", "Map(1) { 'api key' => [REDACTED] }"],
+      [
+        String.raw`{"body":"{\"api key\":\"x1\"}"}`,
+        String.raw`{"body":"{\"api key\":[REDACTED]}"}`,
+      ],
+      // Quotes show the whole name, so it is held to what an attribute's is.
+      ['{"Password For Login":"x1"}', '{"Password For Login":[REDACTED]}'],
+      ['{"Password 2":"x1"}', '{"Password 2":[REDACTED]}'],
+      ["Api Key: sk_live_9f3c", "Api Key: [REDACTED]"],
+      [
+        "rejected: my api key = x1, retry",
+        "rejected: my api key = [REDACTED], retry",
+      ],
+      ["session id: s%3AQb2x.k9f3", "session id: [REDACTED]"],
+      ["failed session id=x1 again", "failed session id=[REDACTED] again"],
+      ["password confirmation: hunter2", "password confirmation: [REDACTED]"],
+      ["private key: MIIEvQIBADAN", "private key: [REDACTED]"],
+      ["aws secret access key: wJalr", "aws secret access key: [REDACTED]"],
+      ["secret key: x1", "secret key: [REDACTED]"],
+    ])("masks a credential named with spaces: %s", (line, expected) => {
+      expect(redactor.redactMessage(line)).toBe(expected);
+    });
+
+    it.each([
+      "the user entered a key: value",
+      "primary key: 42, foreign key: orders_fk",
+      "invalid password for user: bob",
+      "password reset for user: bob",
+      "password must be at least: 8",
+      "password length: 8",
+      "login failed, wrong password. attempts: 3",
+      "failed to verify token for id: 42",
+      // `private` is the value of the pair before.
+      "scope=private key=orders",
+      `valid ? "password is set" : "none"`,
+      `"api key: " + reason + "."`,
+    ])("leaves %s, which names no credential, alone", (line) => {
+      expect(redactor.redactMessage(line)).toBe(line);
+    });
+
+    it("masks a configured key written with spaces", () => {
+      const configured = new LogRedactor({
+        keys: ["pin code", "social_security_number", "tenant_ref"],
+      });
+
+      expect(
+        configured.redactMessage(
+          'enter pin code: 123, {"Pin Code":"123"} social security number: 078 sent tenant_ref=acme',
+        ),
+      ).toBe(
+        'enter pin code: [REDACTED], {"Pin Code":[REDACTED]} social security number: [REDACTED] sent tenant_ref=[REDACTED]',
+      );
+    });
+
     it("masks a command's option named as a credential", () => {
       expect(
         redactor.redactMessage(
@@ -276,6 +333,12 @@ describe("LogRedactor", () => {
       ["empty values", "password: ".repeat(30_000)],
       ["keys only", "password".repeat(30_000)],
       ["nested opening", "token={".repeat(30_000)],
+      ["words only", "password ".repeat(30_000)],
+      ["words before one separator", "api ".repeat(30_000) + "key: x"],
+      ["spaced names", "a b key: ".repeat(30_000)],
+      ["blanks before a name", (" ".repeat(200) + "key: ").repeat(1_000)],
+      ["unclosed quoted names", '"api key '.repeat(30_000)],
+      ["quoted names never opened", 'api b key": '.repeat(30_000)],
     ])("scans %s in linear time", (_name, text) => {
       const startedAt = performance.now();
 
@@ -894,6 +957,15 @@ describe("LogRedactor", () => {
         'const header = "Authorization: Basic dTpw";',
         'const header = "Authorization: [REDACTED]";',
       ],
+      [
+        'const headers = { "Api Key": "sk_live_abc" };',
+        'const headers = { "Api Key": [REDACTED] };',
+      ],
+      ["// private key: MIIEvQIBADAN", "// private key: [REDACTED]"],
+      [
+        'const t = `{"api key": 12345}`;',
+        'const t = `{"api key": [REDACTED]}`;',
+      ],
       // JSON inside a string: the value is quoted, with escaped quotes.
       [
         String.raw`const body = "{\"password\":\"hunter2\"}";`,
@@ -919,6 +991,12 @@ describe("LogRedactor", () => {
       "/* don't */ const token = await sign(user);",
       "const msg = `ok ${ { a: 1 }.a }`; const token = await sign(user);",
       "const s = 'it' + \"s\"; if (password !== confirmation) {",
+      'private key = "users";',
+      'case "private key": return sign(user);',
+      'const body = { "api key": value };',
+      'private key: "asc" | "desc";',
+      'throw new Error("no api key: " + reason + ".");',
+      'return ok ? "password is set" : "none";',
     ])("leaves %s as it was", (line) => {
       // Code, or where a string ends: no value to mask.
       expect(redactor.redactSource([line])).toEqual([line]);
