@@ -387,23 +387,23 @@ describe.each<Platform>(onPlatforms(["express", "node"]))(
         [
           "a literal of the wrong type",
           400,
-          "mutation { verifyOtp(code: 489213) }",
+          "mutation { verifyOtp(code: 4892137750264831) }",
         ],
         [
           "a variable of the wrong type",
           400,
           "mutation ($code: String!) { verifyOtp(code: $code) }",
-          { code: 489213 },
+          { code: 4892137750264831 },
         ],
         [
           "a document that does not parse",
           400,
-          'mutation { verifyOtp(code "48\\"9213") }',
+          'mutation { verifyOtp(code "48\\"92137750264831") }',
         ],
         [
           "an argument refused as its field runs",
           500,
-          'query ($n: String = "a") { countNames(names: [$n, "489213"]) }',
+          'query ($n: String = "a") { countNames(names: [$n, "4892137750264831"]) }',
           { n: null },
         ],
       ])(
@@ -423,7 +423,8 @@ describe.each<Platform>(onPlatforms(["express", "node"]))(
             /^(GRAPHQL_[A-Z_]+|BAD_USER_INPUT|GraphQL request error)$/,
           );
           expect(snapshot.attributes?.statusCode).toBe(statusCode);
-          expect(JSON.stringify(snapshot)).not.toContain("9213");
+          // Long enough not to turn up in a duration by chance.
+          expect(JSON.stringify(snapshot)).not.toContain("92137750264831");
         },
       );
     });
