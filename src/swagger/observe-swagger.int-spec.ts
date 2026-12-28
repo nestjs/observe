@@ -38,6 +38,7 @@ const LIST = {
   endpoints: [
     { method: "GET", path: "/api/v1/orders/:id", ...NUMBERS },
     { method: "GET", path: "/api/v1/orders/:id/numbers", ...NUMBERS },
+    { method: "GET", path: "/api/v1/files/*path", ...NUMBERS },
     { method: "GET", path: "/reset-password/s3cr3t", ...NUMBERS },
   ],
 };
@@ -48,8 +49,16 @@ const DETAILS = {
   statuses: { 200: 8, 500: 1 },
   counted: 9,
 };
-/** Without the one route that is to be hidden from it. */
-const DOCUMENT = { paths: { "/api/v1/orders/{id}": { get: {} } } };
+/**
+ * Without the routes that are to be hidden from it, and with one nobody called
+ * where a hidden one was.
+ */
+const DOCUMENT = {
+  paths: {
+    "/api/v1/orders/{id}": { get: {} },
+    "/api/v1/files/{id}": { get: {} },
+  },
+};
 
 const { ObserveModule, ObserveInstrument } = createObserveModule({
   attachTraceIdToLogs: false,
@@ -169,6 +178,8 @@ describe.each(PLATFORMS)("observeSwagger beside a page on %s", (platform) => {
       "GET /admin",
       "GET /api/v1/orders/:id/numbers",
       "GET /api/v1/orders/{id}/numbers",
+      "GET /api/v1/files/{id}",
+      "GET /api/v1/files/{path}",
       "GET /reset-password/s3cr3t",
     ]) {
       await readEndpoint(undocumented).expect(200, {});

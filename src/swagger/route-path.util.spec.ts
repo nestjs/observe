@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  pathOfRoute,
-  shapeOfPath,
-  withoutLastSlash,
-} from "./route-shape.util.js";
+import { pathOfRoute, withoutLastSlash } from "./route-path.util.js";
 
 describe("pathOfRoute", () => {
   it.each([
@@ -36,16 +32,6 @@ describe("pathOfRoute", () => {
   });
 });
 
-describe("shapeOfPath", () => {
-  it.each([
-    ["/orders", "/orders"],
-    ["/orders/{id}", "/orders/{}"],
-    ["/flights/{from}-{to}/{the rest}", "/flights/{}-{}/{}"],
-  ])("%s is %s", (path, shape) => {
-    expect(shapeOfPath(path)).toBe(shape);
-  });
-});
-
 describe("withoutLastSlash", () => {
   it.each([
     ["/orders/", "/orders"],
@@ -66,6 +52,6 @@ describe("an address made to take long", () => {
   ])("does not: %s", { timeout: 1_000 }, (_, part) => {
     const address = `/${part.repeat(50_000)}x`;
 
-    expect(shapeOfPath(pathOfRoute(address))).toMatch(/x$/);
+    expect(pathOfRoute(address)).toMatch(/x$/);
   });
 });

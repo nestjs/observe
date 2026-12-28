@@ -78,20 +78,6 @@ describe("routesOf", () => {
       { "/files/{id}": "/files/:id(\\d+)" },
     ],
     [
-      "goes by the shape for a parameter the document calls something else",
-      ["/orders/{orderId}/items/{no}"],
-      ["/orders/:order/items/:item", "/orders/:id/items/:id"],
-      undefined,
-      { "/orders/{orderId}/items/{no}": "/orders/:order/items/:item" },
-    ],
-    [
-      "goes by it for one when the other is known by name",
-      ["/files/{fileId}", "/files/{path}"],
-      ["/files/:id", "/files/*"],
-      undefined,
-      { "/files/{fileId}": "/files/:id", "/files/{path}": "/files/*" },
-    ],
-    [
       "does not take a hidden wildcard for a parameter",
       ["/files/{id}"],
       ["/files/*path"],
@@ -99,11 +85,25 @@ describe("routesOf", () => {
       {},
     ],
     [
-      "does not choose between two",
-      ["/files/{fileId}", "/files/{name}"],
+      "nor a hidden parameter for a wildcard",
+      ["/files/{path}"],
       ["/files/:id"],
       undefined,
       {},
+    ],
+    [
+      "nor one parameter for another",
+      ["/files/{id}"],
+      ["/files/:slug"],
+      undefined,
+      {},
+    ],
+    [
+      "knows a wildcard without a name by the one Nest gives it",
+      ["/files/{id}", "/files/{path}"],
+      ["/files/*"],
+      undefined,
+      { "/files/{path}": "/files/*" },
     ],
     [
       "finds them behind the prefix a document leaves out",
@@ -156,8 +156,8 @@ describe("routesOf", () => {
     );
 
     expect(Array.from(routes, ([key, { method }]) => [key, method])).toEqual([
-      ["QUERY /orders", "QUERY"],
       ["POST /orders", "POST"],
+      ["QUERY /orders", "QUERY"],
     ]);
   });
 });
