@@ -787,7 +787,7 @@ export interface ObserveOptions {
   openTelemetry?: boolean;
   /**
    * Spans for what leaves the process: database queries (`pg`, `mysql2`, `mssql`,
-   * `mongodb` - and so every ORM built on them) and outbound HTTP requests
+   * `tedious`, `mongodb` - and so every ORM built on them) and outbound HTTP requests
    * (`fetch`/undici and `node:http`, so axios too). On by default; `false`
    * switches all of it off.
    *

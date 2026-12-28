@@ -28,6 +28,11 @@ import { patchMysql2 } from "./mysql2.integration.js";
 import { OutgoingSpanRecorder } from "./outgoing-span.recorder.js";
 import { patchPg } from "./pg.integration.js";
 import {
+  patchKnexQueue,
+  patchTedious,
+  skipMssqlConnections,
+} from "./tedious.integration.js";
+import {
   patchUndiciDispatch,
   patchUndiciUnwrap,
 } from "./undici.integration.js";
@@ -97,6 +102,8 @@ const DRIVER_DEPENDENTS = {
     "@keyv/mongo",
   ],
   mssql: ["@prisma/adapter-mssql"],
+  tedious: ["@mikro-orm/mssql", "@sequelize/mssql"],
+  knex: ["@mikro-orm/knex"],
 } as const;
 
 @Injectable()
@@ -155,6 +162,25 @@ export class OutgoingObserveAgentService implements OnApplicationShutdown {
         "mssql/lib/tedious/request",
         DRIVER_DEPENDENTS.mssql,
         (Request) => patchMssql({ Request }, recorder),
+      );
+      // `mssql` runs on tedious too, and its queries are recorded above.
+      this.patchDriver(
+        "mssql",
+        "mssql/lib/utils",
+        DRIVER_DEPENDENTS.mssql,
+        skipMssqlConnections,
+      );
+      this.patchDriver(
+        "tedious",
+        "tedious",
+        DRIVER_DEPENDENTS.tedious,
+        (module) => patchTedious(module, recorder),
+      );
+      this.patchDriver(
+        "knex",
+        "knex/lib/dialects/mssql",
+        DRIVER_DEPENDENTS.knex,
+        patchKnexQueue,
       );
     }
 
