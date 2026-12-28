@@ -5,6 +5,7 @@ export * from "./observe.constants.js";
 export * from "./objectives/index.js";
 export * from "./observe.module.js";
 export * from "./services/index.js";
+export * from "./swagger/index.js";
 export * from "./trace-span.delegate.js";
 export * from "./types/key-of.type.js";
 export * from "./types/path-value.type.js";
