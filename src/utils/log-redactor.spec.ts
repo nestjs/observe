@@ -1,3 +1,4 @@
+import { inspect } from "node:util";
 import { LogRedactor } from "./log-redactor.js";
 
 /**
@@ -339,6 +340,12 @@ describe("LogRedactor", () => {
       ["blanks before a name", (" ".repeat(200) + "key: ").repeat(1_000)],
       ["unclosed quoted names", '"api key '.repeat(30_000)],
       ["quoted names never opened", 'api b key": '.repeat(30_000)],
+      ["headers opening a list", "cookie: [".repeat(30_000)],
+      ["headers opening a list of strings", "cookie: ['".repeat(30_000)],
+      ["headers behind a list", 'cookie: []x"'.repeat(30_000)],
+      ["inspect prefixes left open", "token=[A ".repeat(30_000)],
+      ["inspect prefixes with no bracket", "token=A [b".repeat(30_000)],
+      ["lists of strings", "token=['a', 'b'] ".repeat(30_000)],
     ])("scans %s in linear time", (_name, text) => {
       const startedAt = performance.now();
 
@@ -348,6 +355,152 @@ describe("LogRedactor", () => {
       // Generous, for a loaded machine: a scan that rescanned the rest of the
       // text per key would take tens of seconds on these.
       expect(performance.now() - startedAt).toBeLessThan(1000);
+    });
+  });
+
+  describe("headers printed as a list or an object", () => {
+    // What `res.getHeaders()` returns once a response sets two cookies.
+    const headers = Object.assign(Object.create(null), {
+      "x-powered-by": "Express",
+      "set-cookie": ["sid=s3cr3t; Path=/; HttpOnly", "theme=s3cr3t; Path=/"],
+      etag: "W/1",
+    }) as Record<string, unknown>;
+
+    it("masks a list of cookies in JSON", () => {
+      expect(redactor.redactMessage(`headers ${JSON.stringify(headers)}`)).toBe(
+        'headers {"x-powered-by":"Express","set-cookie":[REDACTED],"etag":"W/1"}',
+      );
+    });
+
+    it("masks a list of cookies in JSON inside a string", () => {
+      const message = JSON.stringify({ message: JSON.stringify(headers) });
+
+      expect(redactor.redactMessage(message)).toBe(
+        String.raw`{"message":"{\"x-powered-by\":\"Express\",\"set-cookie\":[REDACTED],\"etag\":\"W/1\"}"}`,
+      );
+    });
+
+    it.each([80, 20, Infinity])(
+      "masks a list of cookies as util.inspect prints it (breakLength %s)",
+      (breakLength) => {
+        const output = redactor.redactMessage(
+          inspect(headers, { breakLength }),
+        );
+
+        expect(output).not.toContain("s3cr3t");
+        expect(output).toContain("'set-cookie': [REDACTED],");
+        expect(output).toContain("etag: 'W/1'");
+      },
+    );
+
+    it("masks an object under a header's name", () => {
+      expect(
+        redactor.redactMessage('{"cookie":{"sid":"s3cr3t"},"status":200}'),
+      ).toBe('{"cookie":[REDACTED],"status":200}');
+      expect(
+        redactor.redactMessage('{"authorization":{"value":"s3cr3t"},"a":1}'),
+      ).toBe('{"authorization":[REDACTED],"a":1}');
+    });
+
+    it("is not ended by a bracket inside a cookie", () => {
+      const value = {
+        "set-cookie": ["a=x]y; s3cr3t", "it's=x]; s3cr3t", "b=s3cr3t"],
+        status: 200,
+      };
+      const json = JSON.stringify(value);
+
+      expect(redactor.redactMessage(json)).toBe(
+        '{"set-cookie":[REDACTED],"status":200}',
+      );
+      expect(redactor.redactMessage(inspect(value))).toMatch(
+        /^\{\s+'set-cookie': \[REDACTED\],\s+status: 200\s+\}$/,
+      );
+      for (const printed of [
+        json,
+        JSON.stringify(value, null, 2),
+        inspect(value),
+      ]) {
+        const output = redactor.redactMessage(
+          JSON.stringify({ message: printed, status: 200 }),
+        );
+
+        expect(output).not.toContain("s3cr3t");
+        expect(output).toMatch(/,"status":200\}$/);
+      }
+    });
+
+    it("masks what util.inspect prints behind a type", () => {
+      class Credentials {
+        value = "s3cr3t";
+      }
+      const parsed = Object.assign(Object.create(null), { sid: "s3cr3t" });
+      for (const value of [
+        parsed,
+        new Map([["sid", "s3cr3t"]]),
+        new Set(["s3cr3t"]),
+        new Credentials(),
+      ]) {
+        expect(redactor.redactMessage(inspect({ cookie: value, a: 1 }))).toBe(
+          "{ cookie: [REDACTED], a: 1 }",
+        );
+        expect(
+          redactor.redactMessage(inspect({ credentials: value, a: 1 })),
+        ).toBe("{ credentials: [REDACTED], a: 1 }");
+      }
+    });
+
+    it("masks one under a name written with spaces", () => {
+      const value = ["a=x]y; s3cr3t", "b=s3cr3t"];
+      for (const name of ["Session Cookie", "Api Key"]) {
+        expect(
+          redactor.redactMessage(JSON.stringify({ [name]: value, a: 1 })),
+        ).toBe(`{"${name}":[REDACTED],"a":1}`);
+        expect(redactor.redactMessage(inspect({ [name]: value, a: 1 }))).toBe(
+          `{ '${name}': [REDACTED], a: 1 }`,
+        );
+        expect(
+          redactor.redactSource([`// ${name}: ${JSON.stringify(value)}`]),
+        ).toEqual([`// ${name}: [REDACTED]`]);
+      }
+    });
+
+    it("masks a list cut off before it closes", () => {
+      expect(
+        redactor.redactMessage('{"set-cookie":["sid=s3cr3t; Path=/","b=s3c'),
+      ).toBe('{"set-cookie":[REDACTED]');
+    });
+
+    it.each(["[x]=1; sid=s3cr3t", "[x], sid=s3cr3t", "{x},; sid=s3cr3t"])(
+      "still masks the whole line of a cookie that opens with a bracket (%s)",
+      (cookies) => {
+        expect(redactor.redactMessage(`Cookie: ${cookies}\nnext`)).toBe(
+          "Cookie: [REDACTED]\nnext",
+        );
+      },
+    );
+
+    it("leaves JSON after a bare value alone", () => {
+      expect(
+        redactor.redactMessage('token: Expired {"status":401,"path":"/me"}'),
+      ).toBe('token: [REDACTED] {"status":401,"path":"/me"}');
+    });
+
+    it("masks one in a string or comment of source, and no further", () => {
+      expect(
+        redactor.redactSource([
+          `const a = '{"set-cookie":["sid=s3cr3t"],"b":1}'; run(a);`,
+          String.raw`const b = "{\"cookie\":[\"sid=s3cr3t\"]}"; run(b);`,
+          'const c = `{"credentials":{"v":"s3cr3t"}}`; run(c);',
+          '// cookie: ["sid=s3cr3t"',
+          'const d = "cookie: [" + sid + "]";',
+        ]),
+      ).toEqual([
+        `const a = '{"set-cookie":[REDACTED],"b":1}'; run(a);`,
+        String.raw`const b = "{\"cookie\":[REDACTED]}"; run(b);`,
+        'const c = `{"credentials":[REDACTED]}`; run(c);',
+        "// cookie: [REDACTED]",
+        'const d = "cookie: [REDACTED]" + sid + "]";',
+      ]);
     });
   });
 
@@ -1062,6 +1215,15 @@ describe("LogRedactor", () => {
       redactor.redactSource(["`${".repeat(30_000) + "token=a"]);
       redactor.redactSource(["/* token=a ".repeat(30_000)]);
       redactor.redactSource(['"token=a&'.repeat(30_000)]);
+
+      expect(performance.now() - startedAt).toBeLessThan(500);
+    });
+
+    it("reads a frame of lists in strings and comments in linear time", () => {
+      const startedAt = performance.now();
+
+      redactor.redactSource(["// " + "token=[] ".repeat(30_000)]);
+      redactor.redactSource(["`" + "token=[]${'token=[]'}".repeat(30_000)]);
 
       expect(performance.now() - startedAt).toBeLessThan(500);
     });

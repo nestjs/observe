@@ -245,6 +245,21 @@ const BARE_VALUE_END = /[\s,;&}"']/;
  */
 const HEADER_VALUE_END = /[\r\n"'\\}]/;
 const SCHEME_WORD = /^(?:bearer|basic|token)$/i;
+/**
+ * What follows a header printed as a list or an object: where any header value
+ * ends, or a comma and the next entry. Anything else is still the header's, for
+ * a cookie may be named `[x]`: `Cookie: [x]=1; sid=...`, `Cookie: [x],; sid=...`.
+ */
+const AFTER_STRUCTURE =
+  /[ \t]*(?:$|[\r\n"'\\}]|,[ \t]*(?:$|[\r\n"'\\]|[\w$-]{1,128}:))/y;
+/**
+ * What `util.inspect` writes in front of a bracket: `[Object: null prototype]`,
+ * `Map(1)`, a class's name. The bracket must stand apart from what it holds, as
+ * `inspect` prints one, so `token: Expired {"status":401}` is a word and then
+ * JSON. The counts are bounded so a run of openings is not reread from each.
+ */
+const INSPECT_PREFIX =
+  /(?:\[[^\][\r\n]{1,128}: null prototype\]|[A-Z][\w$]{0,127}(?:\(\d{1,16}\))?(?: \[[^\][\r\n]{1,128}\])?) (?=[{[](?:[\s}\]]|\\n))/y;
 
 /**
  * `key=value` / `"key": "value"`, the value masked and the key kept - a log
@@ -305,6 +320,9 @@ function keyValueRule(
       }
       const candidate = new RegExp(KEY_CANDIDATE.source, "g");
       const textAt = literalValuesOnly ? sourceTextReader(text) : undefined;
+      // Kept until the scan passes it, so a string or comment holding many
+      // values is read for its end once.
+      const spanEnds = textAt && new Map<SourceSpan, number>();
       let output = "";
       let copiedTo = 0;
       let match: RegExpExecArray | null;
@@ -381,7 +399,12 @@ function keyValueRule(
           if (quotedStart !== -1 && within === match[3]) {
             continue;
           }
-          const end = readBareInText(text, valueStart, header);
+          let spanEnd = spanEnds?.get(within) ?? -1;
+          if ((first === "{" || first === "[") && spanEnd <= valueStart) {
+            spanEnd = endOfSpan(text, valueStart, within);
+            spanEnds?.set(within, spanEnd);
+          }
+          const end = readBareInText(text, valueStart, header, spanEnd);
           if (end !== -1) {
             output += text.slice(copiedTo, valueStart);
             output += mask(text.slice(valueStart, end));
@@ -481,9 +504,22 @@ function sourceTextReader(text: string): (at: number) => SourceSpan {
 /**
  * Where a value without quotes ends inside a string or comment of source, or
  * -1 when there is none: where a message's would, and also at a backtick, a
- * `${`, or the `*\/` closing a comment - the text's own end.
+ * `${`, or the `*\/` closing a comment - the text's own end. A list or an
+ * object is read through its closing bracket, up to `spanEnd`.
  */
-function readBareInText(text: string, at: number, header: boolean): number {
+function readBareInText(
+  text: string,
+  at: number,
+  header: boolean,
+  spanEnd: number,
+): number {
+  if (text[at] === "{" || text[at] === "[") {
+    // Read no further than the string or comment it is written in.
+    const span = text.slice(0, spanEnd);
+    return header
+      ? readHeader(span, at)
+      : runUntil(span, readBracketed(span, at), BARE_VALUE_END);
+  }
   const stop = header ? HEADER_VALUE_END : BARE_VALUE_END;
   let end = at;
   while (end < text.length) {
@@ -501,6 +537,23 @@ function readBareInText(text: string, at: number, header: boolean): number {
   }
   // Nothing, or the next pair's key.
   return end === at || text[end - 1] === ":" ? -1 : end;
+}
+
+/** Where the string, template literal or comment that `at` sits in ends. */
+function endOfSpan(text: string, at: number, within: SourceSpan): number {
+  for (let i = at; i < text.length; i++) {
+    const char = text[i];
+    if (within === "comment") {
+      if (char === "\n" || (char === "*" && text[i + 1] === "/")) {
+        return i;
+      }
+    } else if (char === "\\") {
+      i++;
+    } else if (char === within || (char === "\n" && within !== "`")) {
+      return i;
+    }
+  }
+  return text.length;
 }
 
 /**
@@ -617,6 +670,7 @@ function readValue(
   }
 
   let end: number;
+  const bracket = literalValuesOnly ? -1 : structureAt(text, at);
   if (first === "\\" && (text[at + 1] === '"' || text[at + 1] === "'")) {
     end = readEscapedQuoted(text, at);
   } else if (first === '"' || first === "'" || first === "`") {
@@ -624,10 +678,10 @@ function readValue(
   } else if (literalValuesOnly) {
     return -1;
   } else if (header) {
-    end = runUntil(text, at, HEADER_VALUE_END);
+    end = readHeader(text, at);
     return end === at ? -1 : end;
-  } else if (first === "{" || first === "[") {
-    end = readBracketed(text, at);
+  } else if (bracket !== -1) {
+    end = readBracketed(text, bracket);
   } else {
     end = runUntil(text, at, BARE_VALUE_END);
     if (end === at || text[end - 1] === ":") {
@@ -648,12 +702,7 @@ function readValue(
   }
   // A quoted name rather than a value: `"currentPassword": "newPassword": x`.
   const after = skipBlanks(text, end);
-  if (
-    text[after] === ":" &&
-    end < text.length &&
-    first !== "{" &&
-    first !== "["
-  ) {
+  if (text[after] === ":" && end < text.length && bracket === -1) {
     return -1;
   }
   // Text run on behind a closing quote or bracket is the value's too:
@@ -662,6 +711,39 @@ function readValue(
     end++;
   }
   return end;
+}
+
+/**
+ * An `Authorization` or `Cookie` value written without quotes: the rest of the
+ * line, or the whole list or object the header was printed as. `set-cookie` is
+ * a list whenever a response sets more than one, and the line's own rule stops
+ * at the first quote in it.
+ */
+function readHeader(text: string, at: number): number {
+  const bracket = structureAt(text, at);
+  if (bracket === -1) {
+    return runUntil(text, at, HEADER_VALUE_END);
+  }
+  const end = readBracketed(text, bracket);
+  AFTER_STRUCTURE.lastIndex = end;
+  return AFTER_STRUCTURE.test(text)
+    ? end
+    : runUntil(text, end, HEADER_VALUE_END);
+}
+
+/**
+ * Where the bracket of the list or object printed at `at` opens, past what
+ * `util.inspect` writes in front of one, or -1 when the value is neither.
+ */
+function structureAt(text: string, at: number): number {
+  const first = text[at];
+  if (first === "[" || (first >= "A" && first <= "Z")) {
+    INSPECT_PREFIX.lastIndex = at;
+    if (INSPECT_PREFIX.test(text)) {
+      return INSPECT_PREFIX.lastIndex;
+    }
+  }
+  return first === "{" || first === "[" ? at : -1;
 }
 
 function runUntil(text: string, at: number, stop: RegExp): number {
@@ -752,24 +834,48 @@ function readEscapedQuoted(text: string, at: number): number {
 
 /**
  * An object or array through the bracket that closes it, its strings read as
- * strings. One never closed runs to the end of the text.
+ * strings, so a bracket in one closes nothing. One never closed runs to the
+ * end of the text.
+ *
+ * A `"` always opens a string. The other quotes - those `util.inspect` writes,
+ * and the `\"` of JSON inside a string - open one only where an entry or a
+ * value starts: elsewhere a `'` is an apostrophe.
  */
 function readBracketed(text: string, at: number): number {
   let depth = 0;
+  // Whether an entry or a value may start here, blanks and all.
+  let opens = false;
   for (let i = at; i < text.length; i++) {
     const char = text[i];
-    if (char === "{" || char === "[") {
+    if (char === '"' || (opens && (char === "'" || char === "`"))) {
+      i = readQuoted(text, i) - 1;
+    } else if (char === "\\") {
+      const escaped = text[i + 1];
+      if (opens && (escaped === '"' || escaped === "'")) {
+        i = readEscapedQuoted(text, i) - 1;
+      } else {
+        i++;
+        if (escaped === "n" || escaped === "r" || escaped === "t") {
+          // A line break of pretty-printed JSON, itself in a string.
+          continue;
+        }
+      }
+    } else if (char === "{" || char === "[") {
       depth++;
     } else if (char === "}" || char === "]") {
       depth--;
       if (depth === 0) {
         return i + 1;
       }
-    } else if (char === '"') {
-      i = readQuoted(text, i) - 1;
-    } else if (char === "\\") {
-      i++;
+    } else if (
+      char === " " ||
+      char === "\n" ||
+      char === "\r" ||
+      char === "\t"
+    ) {
+      continue;
     }
+    opens = "{[(,:>".includes(char);
   }
   return text.length;
 }

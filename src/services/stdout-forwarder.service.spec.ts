@@ -1,5 +1,6 @@
 import { ConsoleLogger, Logger } from "@nestjs/common";
 import { AsyncLocalStorage } from "async_hooks";
+import { inspect } from "node:util";
 import { ObserveAgentSharedBuffer } from "../agent/observe-agent.shared-buffer.js";
 import { ObserveModuleOptionsWithDefaults } from "../interfaces/index.js";
 import { CALLER_METADATA_KEY } from "../observe.constants.js";
@@ -553,6 +554,45 @@ describe("StdoutForwarderService", () => {
       );
 
       expect(JSON.stringify(buffer.entries[0])).not.toContain("hunter2");
+    });
+
+    it.each([
+      ["console.log", false],
+      ["a JSON logger", true],
+    ])("redacts a list of cookies written by %s", (_name, json) => {
+      const service = build();
+      // What `res.getHeaders()` returns once a response sets two cookies.
+      const headers = Object.assign(Object.create(null), {
+        "x-powered-by": "Express",
+        "set-cookie": [
+          "connect.sid=s3cr3t; Path=/; HttpOnly; SameSite=Lax",
+          "theme=s3cr3t; Path=/; Expires=Wed, 01 Jan 2031 00:00:00 GMT",
+        ],
+        etag: "W/1",
+      }) as Record<string, unknown>;
+      const realStdout = process.stdout.write;
+      // Keeps the lines out of the test output, under the real wrapper.
+      process.stdout.write = (() => true) as typeof process.stdout.write;
+
+      try {
+        service.start();
+        if (json) {
+          const logger = new ConsoleLogger("Ctx", { json: true });
+          logger.log(headers);
+          logger.log(`headers ${JSON.stringify(headers)}`);
+        } else {
+          // Vitest replaces `console`, so what it would have printed.
+          process.stdout.write(`${inspect(headers)}\n`);
+        }
+        service.onModuleDestroy();
+      } finally {
+        process.stdout.write = realStdout;
+      }
+
+      const sent = JSON.stringify(buffer.entries);
+      expect(sent).not.toContain("s3cr3t");
+      expect(sent).toContain("[REDACTED]");
+      expect(sent).toContain("W/1");
     });
 
     it("redacts the context too", () => {
