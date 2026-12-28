@@ -606,7 +606,7 @@ It takes the same path, application and document as `SwaggerModule.setup()`. The
 The application reads the numbers with its API key, and a key only sends telemetry until you allow more: in the project's **API keys**, open the key's menu and choose **Allow reading endpoint numbers**. Until then the page stays as it was, and the log says why.
 
 - **Whoever can open the page can read the numbers.** They are served beside it, as `docs/observe-numbers.json`. What keeps others from `/docs/*` keeps them from the numbers too, wherever it is registered, as long as that is before `SwaggerModule.setup()` is called.
-- **Only the endpoints in the document have numbers.** A route you hide with `@ApiExcludeEndpoint()` isn't served, nor is the address of a request no route answered. On a page that offers several documents, the numbers are on this application's own.
+- **Only the endpoints in the document have numbers.** A route you hide with `@ApiExcludeEndpoint()` isn't served, nor is the address of a request no route answered. Endpoints are matched by method and path as the document writes them, parameter names included, so a document you write by hand has to use the names in your code. Two routes it writes alike count as one, even if you hide one of them: that's when only the host, a version that isn't in the path or, on Fastify, a parameter's pattern tells them apart. On a page that offers several documents, the numbers are on this application's own.
 - **A page served locally can show production.** Pass that application's key as the fifth argument, with the name to show above the numbers. It works with `enabled: false` too, and in an application without `ObserveModule`.
 
   ```ts

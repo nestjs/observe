@@ -34,11 +34,6 @@ export function pathOfRoute(route: string): string {
   );
 }
 
-/** A document's path whatever its parameters are called: `/orders/{}`. */
-export function shapeOfPath(path: string): string {
-  return path.replace(/\{[^{}]*\}/g, "{}");
-}
-
 /** `/orders/` is `/orders`; the root is what it is. */
 export function withoutLastSlash(path: string): string {
   return path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
