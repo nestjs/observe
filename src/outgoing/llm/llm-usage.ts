@@ -65,12 +65,28 @@ function inputTokens(usage: Json): number | undefined {
 
 function outputTokens(usage: Json): number | undefined {
   return (
-    count(usage.completion_tokens) ??
+    completionTokens(usage) ??
     count(usage.output_tokens) ??
     count(usage.outputTokens) ??
     sum(count(usage.candidatesTokenCount), count(usage.thoughtsTokenCount)) ??
     count(cohereBilledUnits(usage)?.output_tokens)
   );
+}
+
+/**
+ * `completion_tokens`, plus the reasoning tokens xAI leaves out of it. Its
+ * total counts them, which tells its usage from OpenAI's.
+ */
+function completionTokens(usage: Json): number | undefined {
+  const completion = count(usage.completion_tokens);
+  const details = usage.completion_tokens_details;
+  const reasoning = isObject(details)
+    ? count(details.reasoning_tokens)
+    : undefined;
+  const all = sum(count(usage.prompt_tokens), completion, reasoning);
+  return completion !== undefined && all === count(usage.total_tokens)
+    ? sum(completion, reasoning)
+    : completion;
 }
 
 function cachedInputTokens(usage: Json): number | undefined {
