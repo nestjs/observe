@@ -245,6 +245,8 @@ const BARE_VALUE_END = /[\s,;&}"']/;
  */
 const HEADER_VALUE_END = /[\r\n"'\\}]/;
 const SCHEME_WORD = /^(?:bearer|basic|token)$/i;
+/** What makes the value in front of it a name too: `token: ssn = x`. */
+const NEXT_SEPARATOR = /[ \t]*(?::=|=>|:|=(?!=))/y;
 /**
  * What follows a header printed as a list or an object: where any header value
  * ends, or a comma and the next entry. Anything else is still the header's, for
@@ -328,7 +330,9 @@ function keyValueRule(
       let match: RegExpExecArray | null;
       while ((match = candidate.exec(text))) {
         const key = match[2];
-        if (match[4] === "=>" && !match[3]) {
+        const valueStart = match.index + match[0].length;
+        // Inside a value that is masked already, and only read again.
+        if (valueStart < copiedTo || (match[4] === "=>" && !match[3])) {
           continue;
         }
         // In source, where the name sits: in code, or in text.
@@ -359,7 +363,6 @@ function keyValueRule(
             }
           }
         }
-        const valueStart = match.index + match[0].length;
         // `"token=" + token`: a quote opened before the name and not closed
         // after it means the pair is inside a string, and a value starting
         // with that quote is the string ending, not a value.
@@ -409,7 +412,7 @@ function keyValueRule(
             output += text.slice(copiedTo, valueStart);
             output += mask(text.slice(valueStart, end));
             copiedTo = end;
-            candidate.lastIndex = end;
+            candidate.lastIndex = resumeAt(text, valueStart, end);
           }
           continue;
         }
@@ -420,11 +423,22 @@ function keyValueRule(
         output += text.slice(copiedTo, valueStart);
         output += mask(text.slice(valueStart, valueEnd));
         copiedTo = valueEnd;
-        candidate.lastIndex = valueEnd;
+        candidate.lastIndex = resumeAt(text, valueStart, valueEnd);
       }
       return copiedTo === 0 ? text : output + text.slice(copiedTo);
     },
   };
+}
+
+/**
+ * Where the scan goes on after a masked value: past it, or from its start when
+ * a separator follows. The value may then be the name of the next pair, whose
+ * own value is masked as well: `bad token: ssn = x`. It stays masked itself,
+ * for nothing tells such a name from a password.
+ */
+function resumeAt(text: string, valueStart: number, valueEnd: number): number {
+  NEXT_SEPARATOR.lastIndex = valueEnd;
+  return NEXT_SEPARATOR.test(text) ? valueStart : valueEnd;
 }
 
 /**
@@ -692,7 +706,11 @@ function readValue(
       // `token: Bearer eyJ...` - the credential, not just its scheme.
       const credential = skipBlanks(text, end);
       const credentialEnd = runUntil(text, credential, /\s/);
-      return credentialEnd > credential ? credentialEnd : end;
+      // `password: token = x` - a name and its separator, not a scheme.
+      return credentialEnd > credential &&
+        !/^(?::=|=>|:|=)$/.test(text.slice(credential, credentialEnd))
+        ? credentialEnd
+        : end;
     }
     return end;
   }
