@@ -1,5 +1,6 @@
 import {
   llmProviderForHost,
+  llmProviderForUrl,
   modelFromRequestBody,
   modelFromUrlPath,
 } from "./llm-providers.js";
@@ -42,6 +43,25 @@ describe("llmProviderForHost", () => {
     );
   });
 
+  it("recognises Vertex's global and multi-region hosts, and OpenAI's regional ones", () => {
+    for (const host of [
+      "aiplatform.googleapis.com",
+      "aiplatform.eu.rep.googleapis.com",
+      "aiplatform.us.rep.googleapis.com",
+    ]) {
+      expect(llmProviderForHost(host), host).toBe("vertex");
+    }
+    expect(llmProviderForHost("eu.api.openai.com")).toBe("openai");
+    expect(llmProviderForHost("us.api.openai.com:443")).toBe("openai");
+    for (const host of [
+      "evil-aiplatform.example.com",
+      "notaiplatform.googleapis.com",
+      "aiplatform.eu.googleapis.com",
+    ]) {
+      expect(llmProviderForHost(host), host).toBeUndefined();
+    }
+  });
+
   it("leaves every other host alone, unless the application names it", () => {
     expect(llmProviderForHost("api.stripe.com")).toBeUndefined();
     expect(llmProviderForHost("openai.com.evil.example")).toBeUndefined();
@@ -54,6 +74,34 @@ describe("llmProviderForHost", () => {
     );
     expect(llmProviderForHost("llm-gateway.internal:5000", extra)).toBe(
       undefined,
+    );
+  });
+});
+
+describe("llmProviderForUrl", () => {
+  it("reads Azure's Cognitive Services host as a provider under /openai/ only", () => {
+    const host = "https://acme.cognitiveservices.azure.com";
+    for (const path of [
+      "/openai/v1/responses",
+      // As older OpenAI clients join an endpoint that ends with a slash.
+      "//openai/deployments/gpt-5/chat/completions",
+      "/openai/deployments/gpt-5/chat/completions?api-version=2025-04-01",
+    ]) {
+      expect(llmProviderForUrl(new URL(host + path)), path).toBe(
+        "azure-openai",
+      );
+    }
+    expect(
+      llmProviderForUrl(new URL("/speechtotext/v3.2/transcriptions", host)),
+    ).toBeUndefined();
+  });
+
+  it("reads any other URL by its host", () => {
+    const url = new URL("http://llm-gateway.internal:4000/v1/chat/completions");
+    expect(llmProviderForUrl(url)).toBeUndefined();
+    expect(llmProviderForUrl(url, new Set([url.host]))).toBe("custom");
+    expect(llmProviderForUrl(new URL("https://api.openai.com/v1/models"))).toBe(
+      "openai",
     );
   });
 });
