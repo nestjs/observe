@@ -92,6 +92,13 @@ describe("routesOf", () => {
       { "/files/{fileId}": "/files/:id", "/files/{path}": "/files/*" },
     ],
     [
+      "does not take a hidden wildcard for a parameter",
+      ["/files/{id}"],
+      ["/files/*path"],
+      undefined,
+      {},
+    ],
+    [
       "does not choose between two",
       ["/files/{fileId}", "/files/{name}"],
       ["/files/:id"],

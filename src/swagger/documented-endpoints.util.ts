@@ -57,7 +57,9 @@ export function endpointsOf(document: SwaggerDocument): DocumentedEndpoint[] {
  * They are told by the names of their parameters first, since `/files/:id`
  * and `/files/*path` are two endpoints of one shape. The shape alone decides
  * for what is left, whose parameters the document calls something else, and
- * not when two are left of one: nothing says which of them the route is.
+ * not when two are left of one: nothing says which of them the route is. Nor
+ * for a wildcard: a document does not tell it from a parameter, so a hidden
+ * one would pass for a documented `/files/:id`.
  *
  * `recorded` starts with the busiest, and of several that are one endpoint to
  * the document the busiest is it.
@@ -103,7 +105,9 @@ export function routesOf<Recorded extends Endpoint>(
     ),
   );
   const unnamed = recorded.filter(
-    ({ method, path }) => !documented.has(`${method} ${pathOfRoute(path)}`),
+    ({ method, path }) =>
+      !/(?<!\\)\*/.test(path) &&
+      !documented.has(`${method} ${pathOfRoute(path)}`),
   );
   for (const prefix of prefixes) {
     match(unnamed, prefix, shapeOfPath);
