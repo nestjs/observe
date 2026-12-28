@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   addDependencyCommand,
   detectPackageManager,
+  spawnCommand,
 } from "./package-manager.js";
 
 describe("detectPackageManager", () => {
@@ -114,6 +115,25 @@ describe("addDependencyCommand", () => {
     expect(addDependencyCommand("yarn", "x@^1.0.0")).toEqual([
       "yarn",
       ["add", "x@^1.0.0"],
+    ]);
+  });
+});
+
+describe("spawnCommand", () => {
+  // Arguments handed apart next to `shell: true` make Node 24 print DEP0190.
+  it("hands Windows' shell one command line, each argument quoted", () => {
+    expect(spawnCommand("npm", ["install", "x@^1.0.0"], "win32")).toEqual([
+      'npm "install" "x@^1.0.0"',
+      [],
+      true,
+    ]);
+  });
+
+  it("runs the command without a shell elsewhere", () => {
+    expect(spawnCommand("pnpm", ["add", "x@^1.0.0"], "linux")).toEqual([
+      "pnpm",
+      ["add", "x@^1.0.0"],
+      false,
     ]);
   });
 });

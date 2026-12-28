@@ -10,9 +10,13 @@ interface MssqlModule {
   Request?: { prototype?: object };
 }
 
+interface ConnectionOptions {
+  enableQuotedIdentifier?: boolean | null;
+}
+
 interface MssqlRequest extends EventEmitter {
   parent?: {
-    config?: { options?: { enableQuotedIdentifier?: boolean | null } };
+    config?: { options?: ConnectionOptions };
     /** Set when the parent is a `PreparedStatement`: what it was prepared with. */
     statement?: unknown;
     unprepare?: unknown;
@@ -29,7 +33,7 @@ const PREPARED_STATEMENT_PROCEDURES = new Set([
   "sp_unprepare",
 ]);
 
-function describeMssqlStatement(
+export function describeMssqlStatement(
   sql: string,
   enableQuotedIdentifier: boolean,
   redactExecArgs = true,
@@ -241,6 +245,16 @@ function redactExecArguments(sql: string): string {
 }
 
 /**
+ * Names in double quotes only where the driver turns the setting on: its
+ * default and `true`. `null` sends no SET, and the session keeps the server's
+ * own setting, which is OFF as installed - there a double quote opens a string.
+ */
+export function hasQuotedIdentifiers(options?: ConnectionOptions): boolean {
+  const setting = options?.enableQuotedIdentifier;
+  return setting === undefined || setting === true;
+}
+
+/**
  * These internal boundaries follow template expansion and precede pool
  * checkout. The tedious driver's `_batch` delegates to `_query`.
  */
@@ -277,15 +291,9 @@ export function patchMssql(
         sql = prepared;
         procedure = false;
       }
-      // Names in double quotes only where the driver turns the setting on:
-      // its default and `true`. `null` sends no SET, and the session keeps
-      // the server's own setting, which is OFF as installed - there a double
-      // quote opens a string.
-      const quotedIdentifier =
-        this.parent?.config?.options?.enableQuotedIdentifier;
       const { operation, statement } = describeMssqlStatement(
         procedure ? `EXEC ${sql}` : sql,
-        quotedIdentifier === undefined || quotedIdentifier === true,
+        hasQuotedIdentifiers(this.parent?.config?.options),
         !procedure,
       );
       const span = recorder.open(

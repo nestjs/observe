@@ -1,5 +1,6 @@
 import {
   llmProviderForHost,
+  llmProviderForUrl,
   modelFromRequestBody,
   modelFromUrlPath,
 } from "./llm-providers.js";
@@ -42,6 +43,25 @@ describe("llmProviderForHost", () => {
     );
   });
 
+  it("recognises Vertex's global and multi-region hosts, and OpenAI's regional ones", () => {
+    for (const host of [
+      "aiplatform.googleapis.com",
+      "aiplatform.eu.rep.googleapis.com",
+      "aiplatform.us.rep.googleapis.com",
+    ]) {
+      expect(llmProviderForHost(host), host).toBe("vertex");
+    }
+    expect(llmProviderForHost("eu.api.openai.com")).toBe("openai");
+    expect(llmProviderForHost("us.api.openai.com:443")).toBe("openai");
+    for (const host of [
+      "evil-aiplatform.example.com",
+      "notaiplatform.googleapis.com",
+      "aiplatform.eu.googleapis.com",
+    ]) {
+      expect(llmProviderForHost(host), host).toBeUndefined();
+    }
+  });
+
   it("leaves every other host alone, unless the application names it", () => {
     expect(llmProviderForHost("api.stripe.com")).toBeUndefined();
     expect(llmProviderForHost("openai.com.evil.example")).toBeUndefined();
@@ -54,6 +74,34 @@ describe("llmProviderForHost", () => {
     );
     expect(llmProviderForHost("llm-gateway.internal:5000", extra)).toBe(
       undefined,
+    );
+  });
+});
+
+describe("llmProviderForUrl", () => {
+  it("reads Azure's Cognitive Services host as a provider under /openai/ only", () => {
+    const host = "https://acme.cognitiveservices.azure.com";
+    for (const path of [
+      "/openai/v1/responses",
+      // As older OpenAI clients join an endpoint that ends with a slash.
+      "//openai/deployments/gpt-5/chat/completions",
+      "/openai/deployments/gpt-5/chat/completions?api-version=2025-04-01",
+    ]) {
+      expect(llmProviderForUrl(new URL(host + path)), path).toBe(
+        "azure-openai",
+      );
+    }
+    expect(
+      llmProviderForUrl(new URL("/speechtotext/v3.2/transcriptions", host)),
+    ).toBeUndefined();
+  });
+
+  it("reads any other URL by its host", () => {
+    const url = new URL("http://llm-gateway.internal:4000/v1/chat/completions");
+    expect(llmProviderForUrl(url)).toBeUndefined();
+    expect(llmProviderForUrl(url, new Set([url.host]))).toBe("custom");
+    expect(llmProviderForUrl(new URL("https://api.openai.com/v1/models"))).toBe(
+      "openai",
     );
   });
 });
@@ -124,6 +172,26 @@ describe("normalizeUsage", () => {
         prompt_tokens_details: { cached_tokens: 40 },
       }),
     ).toEqual({ inputTokens: 100, outputTokens: 20, cachedInputTokens: 40 });
+  });
+
+  it("adds xAI's reasoning tokens to its output, and OpenAI's only once", () => {
+    // The example of xAI's API reference: 32 + 9 + 94 = 135.
+    expect(
+      normalizeUsage({
+        prompt_tokens: 32,
+        completion_tokens: 9,
+        total_tokens: 135,
+        completion_tokens_details: { reasoning_tokens: 94 },
+      }),
+    ).toEqual({ inputTokens: 32, outputTokens: 103 });
+    expect(
+      normalizeUsage({
+        prompt_tokens: 32,
+        completion_tokens: 103,
+        total_tokens: 135,
+        completion_tokens_details: { reasoning_tokens: 94 },
+      }),
+    ).toEqual({ inputTokens: 32, outputTokens: 103 });
   });
 
   it("adds Anthropic's cache reads and writes to its input", () => {
@@ -483,6 +551,54 @@ describe("EventStreamUsageReader", () => {
       });
       expect(reader.firstEventAt).toBe(42);
     }
+  });
+
+  it("reads Claude's own events in the chunks of an invoke stream", () => {
+    const chunk = (event: object) =>
+      eventStreamMessage("chunk", {
+        bytes: Buffer.from(JSON.stringify(event)).toString("base64"),
+        p: "abcdefgh",
+      });
+    const reader = new EventStreamUsageReader();
+    for (const message of [
+      chunk({
+        type: "message_start",
+        message: {
+          model: "claude-sonnet-4-5-20250929",
+          usage: {
+            input_tokens: 12,
+            cache_read_input_tokens: 100,
+            cache_creation_input_tokens: 20,
+            output_tokens: 1,
+          },
+        },
+      }),
+      chunk({
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "text_delta", text: "Your usage: élevé" },
+      }),
+      chunk({
+        type: "message_delta",
+        delta: { stop_reason: "end_turn" },
+        usage: { output_tokens: 30 },
+      }),
+      chunk({
+        type: "message_stop",
+        "amazon-bedrock-invocationMetrics": {
+          inputTokenCount: 12,
+          outputTokenCount: 30,
+        },
+      }),
+    ]) {
+      reader.push(message);
+    }
+    expect(reader.finish()).toEqual({
+      model: "claude-sonnet-4-5-20250929",
+      inputTokens: 132,
+      outputTokens: 30,
+      cachedInputTokens: 100,
+    });
   });
 
   it("lets an oversized message pass unread and reads what follows", () => {

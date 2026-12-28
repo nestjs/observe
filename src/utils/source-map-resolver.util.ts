@@ -14,6 +14,7 @@ import {
 } from "@jridgewell/trace-mapping";
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
+import { bundledSourcePath } from "./bundled-source.util.js";
 
 /**
  * A stack frame position mapped back to the source it was compiled from.
@@ -141,6 +142,13 @@ function getMap(file: string): LoadedMap | null {
   return loaded;
 }
 
+/** The file behind a source of the map: bundlers name theirs from the project root. */
+function originalFile({ tracer, mapDir }: LoadedMap, source: string): string {
+  const asWritten = tracer.sources[tracer.resolvedSources.indexOf(source)];
+  const bundled = bundledSourcePath(asWritten ?? source);
+  return bundled ? resolve(bundled) : resolve(mapDir, source);
+}
+
 /**
  * Maps a compiled frame position back to the original source.
  *
@@ -178,9 +186,7 @@ export function resolveOriginalPosition(
   }
 
   return {
-    file: position.source.startsWith("/")
-      ? position.source
-      : resolve(map.mapDir, position.source),
+    file: originalFile(map, position.source),
     line: position.line,
     content,
   };

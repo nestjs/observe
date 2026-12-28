@@ -3,6 +3,7 @@ import { stripAnsi } from "./log-line.parser.js";
 import { isUrlOnlySensitiveKey, toGlobalRegExp } from "./redact-url-query.js";
 import {
   createSensitiveKeyMatcher,
+  normaliseKey,
   SensitiveKeyMatcher,
 } from "./sensitive-keys.js";
 import { WEBHOOK_SECRETS } from "./webhook-secrets.js";
@@ -190,9 +191,30 @@ function isBase64Char(code: number): boolean {
  * so each name is tried once, from its first character; a bracket is not part
  * of the name's own run, so `[token=x]` is a name after a bracket. The `--`
  * of a command's option is not part of it either: `--password=x`.
+ *
+ * Of a name written with spaces - `"Api Key": "x"`, `session id: x` - this is
+ * the last word, which may be a number (`"Password 2"`). The words before it
+ * are read back from there, by `quotedNameStart` and `spacedNameStart`.
  */
 const KEY_CANDIDATE =
-  /(?:(?<![\w$.-])|(?<=(?<![\w$.-])--))((?:\\?["'])?)([A-Za-z_$][\w$.-]*(?:\[[\w$.-]*\])*)((?:\\?["'])?)[ \t]*(:=|=>|:|=(?!=))[ \t]*/g;
+  /(?:(?<![\w$.-])|(?<=(?<![\w$.-])--))((?:\\?["'])?)((?:[A-Za-z_$]|(?<=[ \t])\d)[\w$.-]*(?:\[[\w$.-]*\])*)((?:\\?["'])?)[ \t]*(:=|=>|:|=(?!=))[ \t]*/g;
+
+/**
+ * How far back the words of a name written with spaces are looked for. Bounds
+ * the look-back, so a line of nothing but words is still read in linear time.
+ */
+const SPACED_NAME_REACH = 64;
+
+/**
+ * What may follow a word that is a credential by itself and still leave a name
+ * for one: `password confirmation: x`, `secret value: x`, `secret key: x`.
+ *
+ * A closed list, where the shared matcher takes any word, because without
+ * quotes a sentence reads the same as a name: `invalid password for user: bob`
+ * and `password length: 8` say what went wrong, and hold no secret.
+ */
+const CREDENTIAL_NAME_ENDING =
+  /^(?:key|value|hash|confirm|confirmation|again|repeat)$/i;
 
 /**
  * What every name the shared matcher calls sensitive contains, written
@@ -223,6 +245,21 @@ const BARE_VALUE_END = /[\s,;&}"']/;
  */
 const HEADER_VALUE_END = /[\r\n"'\\}]/;
 const SCHEME_WORD = /^(?:bearer|basic|token)$/i;
+/**
+ * What follows a header printed as a list or an object: where any header value
+ * ends, or a comma and the next entry. Anything else is still the header's, for
+ * a cookie may be named `[x]`: `Cookie: [x]=1; sid=...`, `Cookie: [x],; sid=...`.
+ */
+const AFTER_STRUCTURE =
+  /[ \t]*(?:$|[\r\n"'\\}]|,[ \t]*(?:$|[\r\n"'\\]|[\w$-]{1,128}:))/y;
+/**
+ * What `util.inspect` writes in front of a bracket: `[Object: null prototype]`,
+ * `Map(1)`, a class's name. The bracket must stand apart from what it holds, as
+ * `inspect` prints one, so `token: Expired {"status":401}` is a word and then
+ * JSON. The counts are bounded so a run of openings is not reread from each.
+ */
+const INSPECT_PREFIX =
+  /(?:\[[^\][\r\n]{1,128}: null prototype\]|[A-Z][\w$]{0,127}(?:\(\d{1,16}\))?(?: \[[^\][\r\n]{1,128}\])?) (?=[{[](?:[\s}\]]|\\n))/y;
 
 /**
  * `key=value` / `"key": "value"`, the value masked and the key kept - a log
@@ -243,6 +280,12 @@ const SCHEME_WORD = /^(?:bearer|basic|token)$/i;
  * to what a recorded URL is, too: `?key=`, `&sig=`, `?code=` and `&state=`
  * are masked there and nowhere else, so `code=42 state=open` in prose stays.
  *
+ * A name written with spaces is read whole where its quotes show where it
+ * starts, and held to the matcher like any other. Without quotes only the
+ * words that make a credential's name are taken (see `spacedNameStart`), and
+ * in source only inside a string or a comment: in code, `private key = "x"`
+ * declares a field called `key`.
+ *
  * `literalValuesOnly` is the variant for source code, where the text either
  * side of a `:` or `=` is mostly identifiers: `const token = await sign(user)`
  * assigns no secret, and masking `await` would shred every frame that mentions
@@ -255,9 +298,12 @@ const SCHEME_WORD = /^(?:bearer|basic|token)$/i;
  */
 function keyValueRule(
   isSensitiveKey: SensitiveKeyMatcher,
-  checkEveryKey: boolean,
+  configuredKeys: ReadonlySet<string>,
   literalValuesOnly: boolean,
 ): ScanRule {
+  // Configured keys are matched exactly and can be anything, so the cheap stem
+  // test in front of the matcher cannot stand in for them.
+  const checkEveryKey = configuredKeys.size > 0;
   const isSensitive = (key: string) => {
     const bare = key.replace(/[-_. [\]]/g, "");
     return (checkEveryKey || KEY_STEMS.test(bare)) && isSensitiveKey(key);
@@ -274,25 +320,53 @@ function keyValueRule(
       }
       const candidate = new RegExp(KEY_CANDIDATE.source, "g");
       const textAt = literalValuesOnly ? sourceTextReader(text) : undefined;
+      // Kept until the scan passes it, so a string or comment holding many
+      // values is read for its end once.
+      const spanEnds = textAt && new Map<SourceSpan, number>();
       let output = "";
       let copiedTo = 0;
       let match: RegExpExecArray | null;
       while ((match = candidate.exec(text))) {
         const key = match[2];
-        if (
-          (match[4] === "=>" && !match[3]) ||
-          !(
-            isSensitive(key) ||
-            (isUrlOnlySensitiveKey(key) && isQueryParameter(text, match))
-          )
-        ) {
+        if (match[4] === "=>" && !match[3]) {
           continue;
+        }
+        // In source, where the name sits: in code, or in text.
+        const nameAt = match.index + match[1].length;
+        let quotedStart = -1;
+        let spacedStart = -1;
+        if (
+          !isSensitive(key) &&
+          !(isUrlOnlySensitiveKey(key) && isQueryParameter(text, match))
+        ) {
+          if (match[1]) {
+            continue;
+          }
+          quotedStart = match[3] ? quotedNameStart(text, match) : -1;
+          if (quotedStart !== -1) {
+            if (!isSensitive(text.slice(quotedStart, nameAt + key.length))) {
+              continue;
+            }
+          } else {
+            spacedStart = spacedNameStart(
+              text,
+              match,
+              isSensitive,
+              configuredKeys,
+            );
+            if (spacedStart === -1 || textAt?.(nameAt) === "code") {
+              continue;
+            }
+          }
         }
         const valueStart = match.index + match[0].length;
         // `"token=" + token`: a quote opened before the name and not closed
         // after it means the pair is inside a string, and a value starting
         // with that quote is the string ending, not a value.
-        const enclosing = match[3] ? "" : match[1].replace("\\", "");
+        const opening =
+          spacedStart === -1 ? match[1] : text[spacedStart - 1] ?? "";
+        const enclosing =
+          !match[3] && /["']$/.test(opening) ? opening.replace("\\", "") : "";
         if (
           enclosing &&
           (text[valueStart] === enclosing ||
@@ -301,8 +375,11 @@ function keyValueRule(
           continue;
         }
         const header = HEADER_KEY.test(key.toLowerCase().replace(/[-_]/g, ""));
-        // In source, where the name sits: in code, or in text.
-        const within = textAt?.(match.index + match[1].length);
+        const within = textAt?.(nameAt);
+        // `"no api key: " + reason`: in source the string is known to end here.
+        if (spacedStart !== -1 && within === text[valueStart]) {
+          continue;
+        }
         // A quoted value - `\"x\"` included - is read as in code: a quote
         // there may also be where the string ends (`"a&token=" + t`), but
         // a frame that starts inside a template literal reads its closing
@@ -317,7 +394,17 @@ function keyValueRule(
           first !== "`" &&
           !(first === "\\" && /["']/.test(text[valueStart + 1] ?? ""))
         ) {
-          const end = readBareInText(text, valueStart, header);
+          // `case "private key": return x`: the name was a string of its own,
+          // and what follows it is code.
+          if (quotedStart !== -1 && within === match[3]) {
+            continue;
+          }
+          let spanEnd = spanEnds?.get(within) ?? -1;
+          if ((first === "{" || first === "[") && spanEnd <= valueStart) {
+            spanEnd = endOfSpan(text, valueStart, within);
+            spanEnds?.set(within, spanEnd);
+          }
+          const end = readBareInText(text, valueStart, header, spanEnd);
           if (end !== -1) {
             output += text.slice(copiedTo, valueStart);
             output += mask(text.slice(valueStart, end));
@@ -417,9 +504,22 @@ function sourceTextReader(text: string): (at: number) => SourceSpan {
 /**
  * Where a value without quotes ends inside a string or comment of source, or
  * -1 when there is none: where a message's would, and also at a backtick, a
- * `${`, or the `*\/` closing a comment - the text's own end.
+ * `${`, or the `*\/` closing a comment - the text's own end. A list or an
+ * object is read through its closing bracket, up to `spanEnd`.
  */
-function readBareInText(text: string, at: number, header: boolean): number {
+function readBareInText(
+  text: string,
+  at: number,
+  header: boolean,
+  spanEnd: number,
+): number {
+  if (text[at] === "{" || text[at] === "[") {
+    // Read no further than the string or comment it is written in.
+    const span = text.slice(0, spanEnd);
+    return header
+      ? readHeader(span, at)
+      : runUntil(span, readBracketed(span, at), BARE_VALUE_END);
+  }
   const stop = header ? HEADER_VALUE_END : BARE_VALUE_END;
   let end = at;
   while (end < text.length) {
@@ -439,6 +539,23 @@ function readBareInText(text: string, at: number, header: boolean): number {
   return end === at || text[end - 1] === ":" ? -1 : end;
 }
 
+/** Where the string, template literal or comment that `at` sits in ends. */
+function endOfSpan(text: string, at: number, within: SourceSpan): number {
+  for (let i = at; i < text.length; i++) {
+    const char = text[i];
+    if (within === "comment") {
+      if (char === "\n" || (char === "*" && text[i + 1] === "/")) {
+        return i;
+      }
+    } else if (char === "\\") {
+      i++;
+    } else if (char === within || (char === "\n" && within !== "`")) {
+      return i;
+    }
+  }
+  return text.length;
+}
+
 /**
  * Whether a `KEY_CANDIDATE` match is a parameter of a quoted URL: right
  * after its `?`, `&` or `#`, right before a bare `=`. `a&&state=1` is code.
@@ -451,6 +568,93 @@ function isQueryParameter(text: string, match: RegExpExecArray): boolean {
       (before === "&" && text[match.index - 2] !== "&")) &&
     match[0] === `${match[2]}=`
   );
+}
+
+/**
+ * Where a quoted name whose last word is `match` starts, right after its
+ * opening quote, or -1 when that is not found: `"Api Key": x`. Not a string
+ * chosen by a `?`: `ok ? "password is set" : "none"`.
+ */
+function quotedNameStart(text: string, match: RegExpExecArray): number {
+  const quote = match[3].at(-1);
+  const from = Math.max(0, match.index - SPACED_NAME_REACH);
+  let start = match.index;
+  while (start > from && /[\w$.\-[\] \t]/.test(text[start - 1])) {
+    start--;
+  }
+  // A blank after it is a string that closed there, not one that opens.
+  if (text[start - 1] !== quote || isBlank(text[start])) {
+    return -1;
+  }
+  let before = start - 2;
+  while (before >= from && (text[before] === "\\" || isBlank(text[before]))) {
+    before--;
+  }
+  return text[before] === "?" ? -1 : start;
+}
+
+/**
+ * Where a credential's name written with spaces and without quotes starts,
+ * its last word being `match`, or -1 when the words before it make no such
+ * name.
+ *
+ * Nothing shows where such a name starts, so the matcher cannot be handed the
+ * words in front as they are: it would take `password for user` for one.
+ * A name is two words the matcher knows only together (`api key`,
+ * `session id`), a credential and one of `CREDENTIAL_NAME_ENDING`, or one the
+ * deployment configured, of any number of words.
+ */
+function spacedNameStart(
+  text: string,
+  match: RegExpExecArray,
+  isSensitive: SensitiveKeyMatcher,
+  configuredKeys: ReadonlySet<string>,
+): number {
+  const key = match[2];
+  const nameEnd = match.index + key.length;
+  const from = Math.max(0, match.index - SPACED_NAME_REACH);
+  let start = match.index;
+  while (start > from && isBlank(text[start - 1])) {
+    let wordEnd = start;
+    while (wordEnd > from && isBlank(text[wordEnd - 1])) {
+      wordEnd--;
+    }
+    // `wrong password. attempts: 3` - a sentence that ended, not a name.
+    if (wordEnd === from || !/\w/.test(text[wordEnd - 1])) {
+      return -1;
+    }
+    let wordStart = wordEnd;
+    while (wordStart > from && /[\w$.-]/.test(text[wordStart - 1])) {
+      wordStart--;
+    }
+    // Cut off by the reach, or the value of the pair before this one:
+    // `scope=private key=orders`.
+    if (
+      (wordStart === from && from > 0) ||
+      (wordStart > 0 && text[wordStart - 1] === match[4])
+    ) {
+      return -1;
+    }
+    const name = text.slice(wordStart, nameEnd);
+    if (
+      configuredKeys.has(normaliseKey(name)) ||
+      (start === match.index &&
+        isSensitive(name) &&
+        (CREDENTIAL_NAME_ENDING.test(key) ||
+          !isSensitive(text.slice(wordStart, wordEnd))))
+    ) {
+      return wordStart;
+    }
+    if (configuredKeys.size === 0) {
+      return -1;
+    }
+    start = wordStart;
+  }
+  return -1;
+}
+
+function isBlank(char: string | undefined): boolean {
+  return char === " " || char === "\t";
 }
 
 /** Where the value starting at `at` ends, or -1 when there is none to mask. */
@@ -466,6 +670,7 @@ function readValue(
   }
 
   let end: number;
+  const bracket = literalValuesOnly ? -1 : structureAt(text, at);
   if (first === "\\" && (text[at + 1] === '"' || text[at + 1] === "'")) {
     end = readEscapedQuoted(text, at);
   } else if (first === '"' || first === "'" || first === "`") {
@@ -473,10 +678,10 @@ function readValue(
   } else if (literalValuesOnly) {
     return -1;
   } else if (header) {
-    end = runUntil(text, at, HEADER_VALUE_END);
+    end = readHeader(text, at);
     return end === at ? -1 : end;
-  } else if (first === "{" || first === "[") {
-    end = readBracketed(text, at);
+  } else if (bracket !== -1) {
+    end = readBracketed(text, bracket);
   } else {
     end = runUntil(text, at, BARE_VALUE_END);
     if (end === at || text[end - 1] === ":") {
@@ -497,12 +702,7 @@ function readValue(
   }
   // A quoted name rather than a value: `"currentPassword": "newPassword": x`.
   const after = skipBlanks(text, end);
-  if (
-    text[after] === ":" &&
-    end < text.length &&
-    first !== "{" &&
-    first !== "["
-  ) {
+  if (text[after] === ":" && end < text.length && bracket === -1) {
     return -1;
   }
   // Text run on behind a closing quote or bracket is the value's too:
@@ -511,6 +711,39 @@ function readValue(
     end++;
   }
   return end;
+}
+
+/**
+ * An `Authorization` or `Cookie` value written without quotes: the rest of the
+ * line, or the whole list or object the header was printed as. `set-cookie` is
+ * a list whenever a response sets more than one, and the line's own rule stops
+ * at the first quote in it.
+ */
+function readHeader(text: string, at: number): number {
+  const bracket = structureAt(text, at);
+  if (bracket === -1) {
+    return runUntil(text, at, HEADER_VALUE_END);
+  }
+  const end = readBracketed(text, bracket);
+  AFTER_STRUCTURE.lastIndex = end;
+  return AFTER_STRUCTURE.test(text)
+    ? end
+    : runUntil(text, end, HEADER_VALUE_END);
+}
+
+/**
+ * Where the bracket of the list or object printed at `at` opens, past what
+ * `util.inspect` writes in front of one, or -1 when the value is neither.
+ */
+function structureAt(text: string, at: number): number {
+  const first = text[at];
+  if (first === "[" || (first >= "A" && first <= "Z")) {
+    INSPECT_PREFIX.lastIndex = at;
+    if (INSPECT_PREFIX.test(text)) {
+      return INSPECT_PREFIX.lastIndex;
+    }
+  }
+  return first === "{" || first === "[" ? at : -1;
 }
 
 function runUntil(text: string, at: number, stop: RegExp): number {
@@ -523,7 +756,7 @@ function runUntil(text: string, at: number, stop: RegExp): number {
 
 function skipBlanks(text: string, at: number): number {
   let end = at;
-  while (text[end] === " " || text[end] === "\t") {
+  while (isBlank(text[end])) {
     end++;
   }
   return end;
@@ -601,31 +834,55 @@ function readEscapedQuoted(text: string, at: number): number {
 
 /**
  * An object or array through the bracket that closes it, its strings read as
- * strings. One never closed runs to the end of the text.
+ * strings, so a bracket in one closes nothing. One never closed runs to the
+ * end of the text.
+ *
+ * A `"` always opens a string. The other quotes - those `util.inspect` writes,
+ * and the `\"` of JSON inside a string - open one only where an entry or a
+ * value starts: elsewhere a `'` is an apostrophe.
  */
 function readBracketed(text: string, at: number): number {
   let depth = 0;
+  // Whether an entry or a value may start here, blanks and all.
+  let opens = false;
   for (let i = at; i < text.length; i++) {
     const char = text[i];
-    if (char === "{" || char === "[") {
+    if (char === '"' || (opens && (char === "'" || char === "`"))) {
+      i = readQuoted(text, i) - 1;
+    } else if (char === "\\") {
+      const escaped = text[i + 1];
+      if (opens && (escaped === '"' || escaped === "'")) {
+        i = readEscapedQuoted(text, i) - 1;
+      } else {
+        i++;
+        if (escaped === "n" || escaped === "r" || escaped === "t") {
+          // A line break of pretty-printed JSON, itself in a string.
+          continue;
+        }
+      }
+    } else if (char === "{" || char === "[") {
       depth++;
     } else if (char === "}" || char === "]") {
       depth--;
       if (depth === 0) {
         return i + 1;
       }
-    } else if (char === '"') {
-      i = readQuoted(text, i) - 1;
-    } else if (char === "\\") {
-      i++;
+    } else if (
+      char === " " ||
+      char === "\n" ||
+      char === "\r" ||
+      char === "\t"
+    ) {
+      continue;
     }
+    opens = "{[(,:>".includes(char);
   }
   return text.length;
 }
 
 function buildDefaultRules(
   isSensitiveKey: SensitiveKeyMatcher,
-  checkEveryKey: boolean,
+  configuredKeys: ReadonlySet<string>,
   literalValuesOnly = false,
 ): CompiledRule[] {
   return [
@@ -673,7 +930,7 @@ function buildDefaultRules(
     },
     // The scheme-prefixed form already masked above collapses here into one
     // `[REDACTED]` under an `Authorization` key, rather than two stacked.
-    keyValueRule(isSensitiveKey, checkEveryKey, literalValuesOnly),
+    keyValueRule(isSensitiveKey, configuredKeys, literalValuesOnly),
     // Bare JWTs - they show up outside any header often enough to matter.
     // A signed one has three parts; an encrypted one (JWE) five, the second
     // of them empty under `alg: dir`.
@@ -845,13 +1102,11 @@ export class LogRedactor {
     this.redactCards = options.useDefaultPatterns !== false;
     this.matchesSensitiveKey = createSensitiveKeyMatcher(options.keys);
 
-    // Configured keys are matched exactly and can be anything, so the cheap
-    // stem test in front of the matcher cannot stand in for them.
-    const checkEveryKey = (options.keys ? [...options.keys].length : 0) > 0;
+    const configuredKeys = new Set([...(options.keys ?? [])].map(normaliseKey));
     const defaults =
       options.useDefaultPatterns === false
         ? []
-        : buildDefaultRules(this.matchesSensitiveKey, checkEveryKey);
+        : buildDefaultRules(this.matchesSensitiveKey, configuredKeys);
     const extra: CompiledRule[] = (options.patterns ?? []).map((pattern) => ({
       // Rebuilt with the global flag: a caller-supplied pattern without /g would
       // silently redact only the first occurrence in a line. And rebuilt when
@@ -867,7 +1122,7 @@ export class LogRedactor {
     this.sourceRules = [
       ...(options.useDefaultPatterns === false
         ? []
-        : buildDefaultRules(this.matchesSensitiveKey, checkEveryKey, true)),
+        : buildDefaultRules(this.matchesSensitiveKey, configuredKeys, true)),
       ...extra,
     ];
   }

@@ -65,12 +65,28 @@ function inputTokens(usage: Json): number | undefined {
 
 function outputTokens(usage: Json): number | undefined {
   return (
-    count(usage.completion_tokens) ??
+    completionTokens(usage) ??
     count(usage.output_tokens) ??
     count(usage.outputTokens) ??
     sum(count(usage.candidatesTokenCount), count(usage.thoughtsTokenCount)) ??
     count(cohereBilledUnits(usage)?.output_tokens)
   );
+}
+
+/**
+ * `completion_tokens`, plus the reasoning tokens xAI leaves out of it. Its
+ * total counts them, which tells its usage from OpenAI's.
+ */
+function completionTokens(usage: Json): number | undefined {
+  const completion = count(usage.completion_tokens);
+  const details = usage.completion_tokens_details;
+  const reasoning = isObject(details)
+    ? count(details.reasoning_tokens)
+    : undefined;
+  const all = sum(count(usage.prompt_tokens), completion, reasoning);
+  return completion !== undefined && all === count(usage.total_tokens)
+    ? sum(completion, reasoning)
+    : completion;
 }
 
 function cachedInputTokens(usage: Json): number | undefined {
@@ -352,13 +368,24 @@ export class SseUsageReader {
 const MAX_EVENT_MESSAGE = 1024 * 1024;
 
 /**
- * Reads an AWS event stream - Bedrock's ConverseStream reply - as it passes
- * through, one message at a time.
+ * The model's own event in a chunk of Bedrock's InvokeModelWithResponseStream
+ * reply, which carries it in base64. Any other payload is returned as it is.
+ */
+function unwrapChunk(payload: string): string {
+  const chunk = /"bytes"\s*:\s*"([^"]*)"/.exec(payload);
+  return chunk ? Buffer.from(chunk[1], "base64").toString() : payload;
+}
+
+/**
+ * Reads an AWS event stream - Bedrock's ConverseStream reply, or a Claude
+ * model's InvokeModelWithResponseStream one - as it passes through, one
+ * message at a time.
  *
  * Each message is a 12-byte prelude (its total length, its headers' length,
  * a checksum), the headers, a JSON payload and a closing checksum. Only
  * payloads that mention `usage` are parsed: Bedrock reports it once, in the
- * closing `metadata` event, beside the input as in its Converse reply.
+ * closing `metadata` event, beside the input as in its Converse reply. Claude
+ * reports it as in Anthropic's own stream, in the events the chunks hold.
  */
 export class EventStreamUsageReader {
   private readonly decoder = new TextDecoder();
@@ -423,8 +450,10 @@ export class EventStreamUsageReader {
       message.buffer,
       message.byteOffset,
     ).getUint32(4);
-    const payload = this.decoder.decode(
-      message.subarray(12 + headersLength, message.byteLength - 4),
+    const payload = unwrapChunk(
+      this.decoder.decode(
+        message.subarray(12 + headersLength, message.byteLength - 4),
+      ),
     );
     if (!payload.includes("sage")) {
       return;

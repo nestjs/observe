@@ -130,3 +130,21 @@ export function addDependencyCommand(
     ? ["npm", ["install", spec]]
     : [manager, ["add", spec]];
 }
+
+/**
+ * How `command` is spawned on `platform`. On Windows through the shell, which
+ * is what finds `npm.cmd`, and as one command line: Node only joins a shell
+ * command's arguments with spaces, and since Node 24 it warns, in the middle
+ * of link's output, that arguments handed to it apart "can lead to security
+ * vulnerabilities" (DEP0190). There `^` is cmd.exe's escape character, so
+ * each argument is quoted.
+ */
+export function spawnCommand(
+  command: string,
+  args: string[],
+  platform: NodeJS.Platform,
+): [command: string, args: string[], shell: boolean] {
+  return platform === "win32"
+    ? [[command, ...args.map((arg) => `"${arg}"`)].join(" "), [], true]
+    : [command, args, false];
+}
