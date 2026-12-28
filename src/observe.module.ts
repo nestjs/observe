@@ -69,6 +69,7 @@ import { fitToLength } from "./utils/fit-to-length.util.js";
 import { inferServiceVersion } from "./utils/infer-service-version.util.js";
 import { LogRedactor } from "./utils/log-redactor.js";
 import { liveTraceId } from "./utils/operation-state.util.js";
+import { usePassedPackages } from "./utils/optional-peer.util.js";
 import { recordOptionsOfApplication } from "./utils/options-of-application.util.js";
 
 /**
@@ -180,6 +181,14 @@ function withServiceVersion<
     );
   }
   return inferred ? { ...options, serviceVersion: inferred.version } : options;
+}
+
+/** What the application set, completed with what the agent works out. */
+function resolveOptions<Options extends ObserveOptions>(
+  options: Options,
+): Options {
+  usePassedPackages(options.packages);
+  return withServiceVersion(withServiceId(withCredentialsFromEnv(options)));
 }
 
 export function createObserveModule<Store extends Record<string, unknown>>(
@@ -320,14 +329,7 @@ export function createObserveModule<Store extends Record<string, unknown>>(
         providers: [
           {
             provide: OBSERVE_OPTIONS,
-            useValue: withServiceVersion(
-              withServiceId(
-                withCredentialsFromEnv({
-                  ...options,
-                  ...observeOpts,
-                }),
-              ),
-            ),
+            useValue: resolveOptions({ ...options, ...observeOpts }),
           },
         ],
       };
@@ -373,14 +375,7 @@ export function createObserveModule<Store extends Record<string, unknown>>(
           provide: OBSERVE_OPTIONS,
           useFactory: async (...args: any[]) => {
             const opts = await useFactory(...args);
-            return withServiceVersion(
-              withServiceId(
-                withCredentialsFromEnv({
-                  ...options,
-                  ...opts,
-                }),
-              ),
-            );
+            return resolveOptions({ ...options, ...opts });
           },
           inject: asyncOptions.inject || [],
         };
@@ -393,14 +388,10 @@ export function createObserveModule<Store extends Record<string, unknown>>(
       return {
         provide: OBSERVE_OPTIONS,
         useFactory: async (optionsFactory: ObserveOptionsFactory) =>
-          withServiceVersion(
-            withServiceId(
-              withCredentialsFromEnv({
-                ...options,
-                ...(await optionsFactory.createObserveOptions()),
-              }),
-            ),
-          ),
+          resolveOptions({
+            ...options,
+            ...(await optionsFactory.createObserveOptions()),
+          }),
         inject: [optionsFactoryToken],
       };
     }

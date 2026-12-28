@@ -170,6 +170,36 @@ export interface CreateObserveModuleOptions {
       };
 }
 
+/** What the agent patches, by the name to import it under. */
+export type ObservedPackageName =
+  | "@nestjs/bullmq"
+  | "@nestjs/graphql/dist/services/resolvers-explorer.service"
+  | "@nestjs/microservices"
+  | "@nestjs/schedule"
+  | "@nestjs/schedule/dist/schedule.explorer"
+  | "@nestjs/websockets/context/ws-context-creator"
+  | "@opentelemetry/api"
+  | "@taskforcesh/bullmq-pro"
+  | "bull"
+  | "bullmq"
+  | "knex/lib/dialects/mssql"
+  | "mongodb/lib/cmap/connection"
+  | "mssql/lib/tedious/request"
+  | "mssql/lib/utils"
+  | "mysql2"
+  | "pg"
+  | "pino"
+  | "tedious"
+  | "undici/lib/dispatcher/dispatcher-base"
+  | "undici/lib/handler/unwrap-handler";
+
+/** Not a promise: a forgotten `await` before `import()` does not compile. */
+type ImportedModule = object & { then?: never };
+
+export type ObservedPackages = {
+  [Name in ObservedPackageName]?: ImportedModule;
+};
+
 export interface ObserveOptions {
   /**
    * Whether the agent runs at all. `false` keeps the module in place - its
@@ -515,6 +545,18 @@ export interface ObserveOptions {
    * you get without asking. Set `enabled: false` to turn it off deliberately.
    */
   redaction?: RedactionOptions;
+
+  /**
+   * The packages to instrument, for an application whose dependencies are
+   * bundled (`nest build --bundle-dependencies`). The agent cannot look them
+   * up there, so the application imports them and passes them in. One that is
+   * not passed is not recorded.
+   *
+   * Not needed otherwise: the agent then finds the packages by itself.
+   * @example { "@nestjs/schedule": schedule, pg }
+   * @default undefined
+   */
+  packages?: ObservedPackages;
 
   /**
    * Whether to enable debug mode for the Observe APM.

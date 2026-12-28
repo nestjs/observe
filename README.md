@@ -694,6 +694,7 @@ Every option, with its default. The [documentation](https://www.observe.nestjs.c
 | `graphql`                |                                     | The same four, once per GraphQL operation. An operation `ignore` matches over HTTP takes the request's trace with it: nothing it reaches is recorded, nor anything else in a batched request it leads. |
 | `ws`                     |                                     | The same four, once per gateway message.                                                                                                                                                          |
 | `jobs`                   |                                     | `ignore`, `tags` and `setAttributes` for queue jobs and scheduled handlers.                                                                                                                       |
+| `packages`               | none                                | The packages to instrument in an app whose dependencies are bundled - see [Bundled dependencies](#bundled-dependencies). |
 | `debug`                  | `false`                             | Logs the SDK's own diagnostics.                                                                                                                                                                   |
 
 `forRootAsync()` also takes `extraProviders`, and `global`, which defaults to `true` - `forRoot()` always registers the module globally.
@@ -721,6 +722,45 @@ Protocol integrations are only loaded when you use them, and their packages are 
 - `@nestjs/schedule` - scheduled job (`@Cron`, `@Interval`, `@Timeout`) instrumentation
 
 These packages, and the database drivers, are looked up while the app runs, which a bundle that contains its dependencies (`nest build --bundle-dependencies`) prevents. Requests are still recorded there, but database queries, jobs, WebSocket messages and RPC calls are not, and GraphQL resolvers that use private members (`#field`) throw. The agent logs a warning at startup when that is the case.
+
+### Bundled dependencies
+
+In such a bundle, import the packages your app uses and pass them as `packages`. Only what is passed is recorded. If your ORM has its own copy of a driver, pass that copy:
+
+```ts
+import * as schedule from "@nestjs/schedule";
+import * as wsContextCreator from "@nestjs/websockets/context/ws-context-creator.js";
+// @ts-ignore: mongodb has no types for this file
+import * as mongodbConnection from "mongodb/lib/cmap/connection.js";
+import * as pg from "pg";
+
+ObserveModule.forRoot({
+  // ...
+  packages: {
+    "@nestjs/schedule": schedule,
+    "@nestjs/websockets/context/ws-context-creator": wsContextCreator,
+    "mongodb/lib/cmap/connection": mongodbConnection,
+    pg,
+  },
+});
+```
+
+Each key is the name to import, without `.js`:
+
+| What is recorded                                                            | Keys to pass                                                                                                                                                                                        |
+| --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Scheduled jobs                                                              | `@nestjs/schedule`, or `@nestjs/schedule/dist/schedule.explorer` before 12.0.1                                                                                                                      |
+| BullMQ jobs                                                                 | `@nestjs/bullmq` and `bullmq`, and `@taskforcesh/bullmq-pro` for BullMQ Pro                                                                                                                         |
+| Bull jobs                                                                   | `bull`                                                                                                                                                                                              |
+| WebSocket messages                                                          | `@nestjs/websockets/context/ws-context-creator`                                                                                                                                                     |
+| RPC calls                                                                   | `@nestjs/microservices`                                                                                                                                                                             |
+| PostgreSQL and MySQL queries                                                | `pg`, `mysql2`                                                                                                                                                                                      |
+| MongoDB queries                                                             | `mongodb/lib/cmap/connection`                                                                                                                                                                       |
+| SQL Server queries                                                          | `mssql/lib/tedious/request`, or `tedious` for an ORM that uses it directly (with Knex, `knex/lib/dialects/mssql` too, imported from its `index.js`). An app with both also passes `mssql/lib/utils` |
+| pino's lines, with `forwardLogs`                                            | `pino`                                                                                                                                                                                              |
+| The trace of an OpenTelemetry SDK in the same process, with `openTelemetry` | `@opentelemetry/api`                                                                                                                                                                                |
+
+`@nestjs/graphql/dist/services/resolvers-explorer.service` is what lets GraphQL resolvers use private members. Import it after `@nestjs/graphql`. Outbound HTTP calls need no package, but calls queued in a pool of the `undici` package only land in the right trace with `undici/lib/dispatcher/dispatcher-base` passed, and `undici/lib/handler/unwrap-handler` where undici has it.
 
 ## Test
 

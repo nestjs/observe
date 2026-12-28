@@ -203,11 +203,11 @@ export class RpcObserveAgentService<Store extends Record<string, unknown>>
       // misconfiguration.
       return undefined;
     }
-    if (!result.module) {
+    if (!result.module?.Transport) {
       // Installed but unloadable is a misconfiguration, and the symptom
       // otherwise is a service whose RPC operations silently never appear.
       this.logger.warn(
-        `@nestjs/microservices is installed but could not be loaded, so RPC operations will not be instrumented: ${describePeerLoadError(result.error)}`,
+        `@nestjs/microservices is installed but could not be loaded, so RPC operations will not be instrumented: ${describePeerLoadError(result.error ?? "it does not export Transport")}`,
       );
       return undefined;
     }

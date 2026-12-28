@@ -4,11 +4,12 @@ import { NodeRuntimeMetricsService } from "../services/node-runtime-metrics.serv
 import { ObserveAgentSharedBuffer } from "./observe-agent.shared-buffer.js";
 import { ObserveAgentWorker } from "./observe-agent.worker.js";
 
-const peers = vi.hoisted(() => ({ canBeLookedUp: true }));
+const peers = vi.hoisted(() => ({ canBeLookedUp: true, passed: false }));
 
 vi.mock("../utils/optional-peer.util.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../utils/optional-peer.util.js")>()),
   canLookUpPeers: () => peers.canBeLookedUp,
+  hasPassedPackages: () => peers.passed,
 }));
 
 /**
@@ -51,6 +52,7 @@ describe("ObserveAgentWorker's notice in a bundled application", () => {
 
   beforeEach(() => {
     peers.canBeLookedUp = false;
+    peers.passed = false;
   });
 
   afterEach(() => {
@@ -64,11 +66,18 @@ describe("ObserveAgentWorker's notice in a bundled application", () => {
     expect(warnings[0]).toContain("--bundle-dependencies");
     expect(warnings[0]).toContain("Database queries");
     expect(warnings[0]).toContain("will not be recorded");
-    expect(warnings[0]).toContain("Build without bundling");
+    expect(warnings[0]).toContain("ObserveModule.forRoot({ packages })");
+    expect(warnings[0]).toContain("build without bundling");
   });
 
   it("stays quiet where packages can be looked up", () => {
     peers.canBeLookedUp = true;
+
+    expect(warningsOf({})).toEqual([]);
+  });
+
+  it("stays quiet when the application passes its packages", () => {
+    peers.passed = true;
 
     expect(warningsOf({})).toEqual([]);
   });

@@ -18,8 +18,11 @@ import { TraceSamplerService } from "../services/trace-sampler.service.js";
 import { KeyOf } from "../types/key-of.type.js";
 import { setAgentHook } from "../utils/shared-hook-slot.util.js";
 import {
+  canLookUpPeers,
   describePeerLoadError,
+  hasPassedPackages,
   loadOptionalPeer,
+  passedPackage,
 } from "../utils/optional-peer.util.js";
 import {
   parseGraphQLOperation,
@@ -46,6 +49,9 @@ import {
  * sharpens its operation id.
  */
 const GRAPHQL_PROTOCOL = "graphql";
+
+const RESOLVERS_EXPLORER_FILE =
+  "@nestjs/graphql/dist/services/resolvers-explorer.service";
 
 /**
  * `@nestjs/graphql`'s metadata keys, inlined as strings so the package stays an
@@ -305,6 +311,20 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
       { getter: "getOnRequestEndHook", repointGetter: true },
     );
     this.isPatched = true;
+    this.warnWhenExplorerIsMissing();
+  }
+
+  /** Passing any package turns off the agent's general warning about bundles. */
+  private warnWhenExplorerIsMissing(): void {
+    if (
+      hasPassedPackages() &&
+      !canLookUpPeers() &&
+      !passedPackage(RESOLVERS_EXPLORER_FILE)
+    ) {
+      this.logger.warn(
+        `GraphQL resolvers that use private members (#field) will throw, because "${RESOLVERS_EXPLORER_FILE}" is not in the "packages" passed to ObserveModule.`,
+      );
+    }
   }
 
   /**
@@ -332,29 +352,11 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
    * instead of wrapping it again.
    */
   private patchResolversExplorer(): void {
-    type Explorer = { ResolversExplorerService?: ResolversExplorerLike };
-    // The entry point first, although it does not export the explorer: the
-    // explorer's file sits on an import cycle that only resolves when the
-    // package is entered the way an application enters it. Loaded on its
-    // own, it throws "Cannot access 'ResolversExplorerService' before
-    // initialization".
-    const entryPoint = loadOptionalPeer<Explorer>("@nestjs/graphql");
-    if (!entryPoint.installed || !entryPoint.module) {
-      // An optional peer; absent, or unable to load, it serves no resolvers.
+    const loaded = this.loadResolversExplorer();
+    if (!loaded) {
       return;
     }
-    let explorer = entryPoint.module.ResolversExplorerService;
-    let loadError: unknown;
-    if (!explorer) {
-      const deepPath = loadOptionalPeer<Explorer>(
-        "@nestjs/graphql",
-        "@nestjs/graphql/dist/services/resolvers-explorer.service.js",
-      );
-      if (deepPath.installed) {
-        explorer = deepPath.module?.ResolversExplorerService;
-        loadError = deepPath.error;
-      }
-    }
+    const { explorer, loadError } = loaded;
     const prototype = explorer?.prototype;
     const originalCreate = (prototype?.[ORIGINAL_CREATE_CONTEXT_CALLBACK] ??
       prototype?.createContextCallback) as CreateContextCallback | undefined;
@@ -387,6 +389,42 @@ export class GraphQLObserveAgentService<Store extends Record<string, unknown>>
         ...rest,
       );
     };
+  }
+
+  /** `undefined` without `@nestjs/graphql`, or when it cannot be loaded. */
+  private loadResolversExplorer():
+    | { explorer?: ResolversExplorerLike; loadError?: unknown }
+    | undefined {
+    type Explorer = { ResolversExplorerService?: ResolversExplorerLike };
+    const passed = passedPackage(RESOLVERS_EXPLORER_FILE) as
+      | Explorer
+      | undefined;
+    if (passed) {
+      return { explorer: passed.ResolversExplorerService };
+    }
+    // The entry point first, although it does not export the explorer: the
+    // explorer's file sits on an import cycle that only resolves when the
+    // package is entered the way an application enters it. Loaded on its
+    // own, it throws "Cannot access 'ResolversExplorerService' before
+    // initialization".
+    const entryPoint = loadOptionalPeer<Explorer>("@nestjs/graphql");
+    if (!entryPoint.installed || !entryPoint.module) {
+      // An optional peer; absent, or unable to load, it serves no resolvers.
+      return undefined;
+    }
+    if (entryPoint.module.ResolversExplorerService) {
+      return { explorer: entryPoint.module.ResolversExplorerService };
+    }
+    const deepPath = loadOptionalPeer<Explorer>(
+      "@nestjs/graphql",
+      `${RESOLVERS_EXPLORER_FILE}.js`,
+    );
+    return deepPath.installed
+      ? {
+          explorer: deepPath.module?.ResolversExplorerService,
+          loadError: deepPath.error,
+        }
+      : {};
   }
 
   /**

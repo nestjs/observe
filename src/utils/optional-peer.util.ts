@@ -1,5 +1,6 @@
 import { createRequire } from "module";
 import { dirname, join } from "path";
+import type { ObservedPackages } from "../interfaces/observe-options.interface.js";
 
 /**
  * What loading an optional peer produced.
@@ -13,6 +14,47 @@ import { dirname, join } from "path";
 export type OptionalPeerResult<T> =
   | { installed: false }
   | { installed: true; module: T | undefined; error?: unknown };
+
+/** What applications passed as `packages`, by the name it is looked up under. */
+const passedPackages = new Map<string, unknown>();
+
+/**
+ * Has the packages an application passes found before any that is looked up.
+ *
+ * Kept for the whole process, as the patches made to them are: a package is
+ * patched once, on prototypes every application in the process shares.
+ */
+export function usePassedPackages(packages?: ObservedPackages): void {
+  for (const [name, module] of Object.entries(packages ?? {})) {
+    if (module) {
+      passedPackages.set(name, commonJsExportsOf(module));
+    }
+  }
+}
+
+export function hasPassedPackages(): boolean {
+  return passedPackages.size > 0;
+}
+
+/** The package or file the application passed under this name, if it did. */
+export function passedPackage(specifier: string): unknown {
+  return passedPackages.get(withoutExtension(specifier));
+}
+
+function hasPassedPartOf(packageName: string): boolean {
+  return [...passedPackages.keys()].some(
+    (name) => name === packageName || name.startsWith(`${packageName}/`),
+  );
+}
+
+function withoutExtension(specifier: string): string {
+  return specifier.replace(/\.js$/, "");
+}
+
+/** `import * as` puts the exports of a CommonJS file under `default`. */
+function commonJsExportsOf(module: unknown): unknown {
+  return (module as { default?: unknown }).default ?? module;
+}
 
 /**
  * Loads an optional peer dependency without a static import, so a service
@@ -46,12 +88,18 @@ export function loadOptionalPeer<T>(
   packageName: string,
   specifier: string = packageName,
 ): OptionalPeerResult<T> {
+  const passed = passedPackage(specifier);
+  if (passed) {
+    return { installed: true, module: passed as T };
+  }
   let require: ReturnType<typeof createRequire>;
   try {
     require = createRequire(import.meta.url);
     require.resolve(packageName);
   } catch {
-    return { installed: false };
+    return hasPassedPartOf(packageName)
+      ? { installed: true, module: undefined, error: notPassed(specifier) }
+      : { installed: false };
   }
   try {
     return { installed: true, module: require(specifier) as T };
@@ -69,6 +117,12 @@ export function loadOptionalPeer<T>(
   }
 }
 
+function notPassed(specifier: string): Error {
+  return new Error(
+    `"${withoutExtension(specifier)}" is not in the "packages" passed to ObserveModule`,
+  );
+}
+
 /**
  * Whether `loadOptionalPeer` can find packages at all in this process.
  *
@@ -76,7 +130,8 @@ export function loadOptionalPeer<T>(
  * means the lookup is broken, not that the package is missing. That is what a
  * bundle does. Rspack replaces the `createRequire` above with a stub that
  * throws for every name, whether or not `node_modules` is deployed, and every
- * optional peer then reads as "not installed", the ones in the bundle too.
+ * optional peer then reads as "not installed", the ones in the bundle too,
+ * unless the application passed it - see `usePassedPackages`.
  *
  * Asked through `loadOptionalPeer` rather than with a `require.resolve` of its
  * own: a bundler can answer one that spells the name out at build time, which
