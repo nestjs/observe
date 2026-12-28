@@ -91,9 +91,16 @@ function planWiring(
   const mainText = readFileSync(join(cwd, mainPath), "utf8");
   const main = parse(ts, mainPath, mainText);
 
-  const create = findNestFactoryCreate(ts, main);
+  const [create, ...others] = findNestFactoryCreates(ts, main);
   if (!create) {
     throw new ManualStep(`${mainPath} has no NestFactory.create() call`);
+  }
+  // The first can be an app that only reads the configuration, or a setup
+  // page: instrumented, it would leave the one serving requests unreported.
+  if (others.length > 0) {
+    throw new ManualStep(
+      `${mainPath} has ${others.length + 1} NestFactory.create() calls, and it is not clear which one serves the requests`,
+    );
   }
   const [rootArgument] = create.arguments;
   if (!rootArgument || !ts.isIdentifier(rootArgument)) {
@@ -593,15 +600,12 @@ function syntaxErrors(ts: TypeScript, path: string, text: string): number {
   ).length;
 }
 
-function findNestFactoryCreate(
+function findNestFactoryCreates(
   ts: TypeScript,
   source: TS.SourceFile,
-): TS.CallExpression | undefined {
-  let found: TS.CallExpression | undefined;
+): TS.CallExpression[] {
+  const found: TS.CallExpression[] = [];
   const visit = (node: TS.Node) => {
-    if (found) {
-      return;
-    }
     if (
       ts.isCallExpression(node) &&
       ts.isPropertyAccessExpression(node.expression) &&
@@ -609,8 +613,7 @@ function findNestFactoryCreate(
       node.expression.expression.text === "NestFactory" &&
       node.expression.name.text === "create"
     ) {
-      found = node;
-      return;
+      found.push(node);
     }
     ts.forEachChild(node, visit);
   };

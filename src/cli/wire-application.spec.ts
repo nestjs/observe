@@ -409,6 +409,15 @@ async function bootstrap() {
       /src\/main\.ts has no NestFactory\.create\(\) call/,
     ],
     [
+      "main.ts creates more than one application",
+      NEST_NEW_MODULE,
+      NEST_NEW_MAIN.replace(
+        "  const app = ",
+        "  const configApp = await NestFactory.create(AppModule);\n  const app = ",
+      ),
+      /src\/main\.ts has 2 NestFactory\.create\(\) calls/,
+    ],
+    [
       "the root module comes from a package",
       NEST_NEW_MODULE,
       NEST_NEW_MAIN.replace("'./app.module'", "'@acme/app'"),
