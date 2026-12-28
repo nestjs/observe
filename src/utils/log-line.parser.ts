@@ -14,6 +14,8 @@
  */
 
 import type { LogLevel } from "@nestjs/common";
+import { stringifyMessage, toLogLevel } from "./log-record.util.js";
+import { isPinoRecord, parsePinoRecord } from "./pino-record.util.js";
 
 export interface ParsedLogLine {
   level?: LogLevel;
@@ -36,6 +38,11 @@ export interface ParsedLogLine {
    */
   traceIdSuffix?: string;
   attributes?: Record<string, unknown>;
+  /**
+   * On a record logged without a message: the fields `message` is the JSON
+   * text of, for whoever redacts it to do so by key.
+   */
+  messageFields?: Record<string, unknown>;
   /**
    * What the line was read as: a record of a JSON logger, a line carrying
    * Nest's text prefix, or neither. A JSON record is always a whole message;
@@ -91,27 +98,6 @@ const TRACE_ID_MARKER = "Trace ID:";
 const TRACE_ID_VALUE_PATTERN = /^\s*(\S+)\s*$/;
 
 /**
- * The levels the collector accepts, which are Nest's own. It refuses a batch
- * carrying any other value whole - every trace and metric in it lost over one
- * log line - so nothing else is ever put in `level`.
- */
-const LOG_LEVELS: ReadonlySet<string> = new Set<LogLevel>([
-  "fatal",
-  "error",
-  "warn",
-  "log",
-  "debug",
-  "verbose",
-]);
-
-/** Other loggers' names for a level the collector models. */
-const LEVEL_ALIASES = new Map<string, LogLevel>([
-  ["info", "log"],
-  ["warning", "warn"],
-  ["trace", "verbose"],
-]);
-
-/**
  * Keys the JSON logger sets that map onto modelled columns; anything else a
  * service attaches is preserved under `attributes`.
  */
@@ -128,16 +114,23 @@ export function stripAnsi(value: string): string {
   return value.replace(ANSI_PATTERN, "");
 }
 
-export function parseLogLine(line: string): ParsedLogLine {
+/** `redactUrl` masks the URL of a request logged as a field, by pino-http say. */
+export function parseLogLine(
+  line: string,
+  redactUrl: (url: string) => string = (url) => url,
+): ParsedLogLine {
   const clean = stripAnsi(line).trimEnd();
 
   return (
-    parseStructured(clean) ??
+    parseStructured(clean, redactUrl) ??
     parseNestText(clean) ?? { message: clean, format: "plain" }
   );
 }
 
-function parseStructured(line: string): ParsedLogLine | null {
+function parseStructured(
+  line: string,
+  redactUrl: (url: string) => string,
+): ParsedLogLine | null {
   // Cheap guard so the common text case never pays for a thrown parse error.
   if (!line.startsWith("{")) {
     return null;
@@ -155,6 +148,9 @@ function parseStructured(line: string): ParsedLogLine | null {
   }
 
   const record = parsed as Record<string, unknown>;
+  if (isPinoRecord(record)) {
+    return parsePinoRecord(record, redactUrl);
+  }
   const level = toLogLevel(record.level);
   // Nest's JSON logger writes whatever it was given as the message, so
   // `logger.error({ orderId })` arrives with an object there. On a record that
@@ -237,22 +233,4 @@ function splitTraceIdSuffix(rest: string): {
     return { message: rest };
   }
   return { message: rest.slice(0, markerIndex).trimEnd(), traceId: value[1] };
-}
-
-// `JSON.stringify` gives up on a message nested deeper than `JSON.parse`
-// accepts; such a line is left to the text path.
-function stringifyMessage(message: unknown): string | undefined {
-  try {
-    return JSON.stringify(message);
-  } catch {
-    return undefined;
-  }
-}
-
-function toLogLevel(value: unknown): LogLevel | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const lower = value.toLowerCase();
-  return LOG_LEVELS.has(lower) ? (lower as LogLevel) : LEVEL_ALIASES.get(lower);
 }
