@@ -41,7 +41,10 @@ import {
   parseOtlpExportMessage,
 } from "../otlp/otlp-export-grant.js";
 import { OtlpTraceExporter } from "../otlp/otlp-trace-exporter.service.js";
-import { canLookUpPeers } from "../utils/optional-peer.util.js";
+import {
+  canLookUpPeers,
+  hasPassedPackages,
+} from "../utils/optional-peer.util.js";
 import {
   collectorEndpointOf,
   hasScaffoldCredentials,
@@ -213,14 +216,14 @@ export class ObserveAgentWorker implements OnModuleInit, OnApplicationShutdown {
    * silent, so nothing else would tell - see `canLookUpPeers`.
    */
   private warnWhenPeersCannotBeLookedUp(): void {
-    if (canLookUpPeers()) {
+    if (canLookUpPeers() || hasPassedPackages()) {
       return;
     }
     this.logger.warn(
       "Observe cannot look up the packages this app uses, which happens when its dependencies are bundled (nest build --bundle-dependencies). " +
         "Database queries, queue and scheduled jobs, WebSocket messages and microservice (RPC) calls will not be recorded, " +
         "and GraphQL resolvers that use private members (#field) will throw. " +
-        "Build without bundling the dependencies to avoid this.",
+        "Pass the packages to `ObserveModule.forRoot({ packages })`, or build without bundling the dependencies, to avoid this.",
     );
   }
 

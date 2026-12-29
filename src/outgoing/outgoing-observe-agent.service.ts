@@ -13,6 +13,7 @@ import { OperationTraceRegistry } from "../services/operation-trace.registry.js"
 import {
   loadAsResolvedBy,
   loadOptionalPeer,
+  passedPackage,
 } from "../utils/optional-peer.util.js";
 import { toGlobalRegExp } from "../utils/redact-url-query.js";
 import type { TraceContext } from "../utils/trace-context.util.js";
@@ -280,7 +281,11 @@ export class OutgoingObserveAgentService implements OnApplicationShutdown {
         /* reported below */
       }
     }
-    if (!patched && this.options.debug) {
+    if (!patched && passedPackage(specifier)) {
+      this.logger.warn(
+        `What "packages" passes as "${specifier}" could not be instrumented, so it will not be recorded. Check that it is the module of that name.`,
+      );
+    } else if (!patched && this.options.debug) {
       this.logger.debug(
         `${packageName} is installed but could not be instrumented, so its queries will not appear as spans.`,
       );

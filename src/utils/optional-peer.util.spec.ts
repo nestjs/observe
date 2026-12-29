@@ -76,6 +76,64 @@ describe("canLookUpPeers", () => {
   });
 });
 
+describe("usePassedPackages", () => {
+  const connection = { Connection: class {} };
+  let peers: typeof import("./optional-peer.util.js");
+
+  beforeEach(async () => {
+    vi.resetModules();
+    peers = await import("./optional-peer.util.js");
+  });
+
+  it("has a passed package found, with or without the extension", () => {
+    const file = "mongodb/lib/cmap/connection";
+    peers.usePassedPackages({ [file]: connection });
+
+    for (const specifier of [file, `${file}.js`]) {
+      expect(peers.loadOptionalPeer("mongodb", specifier)).toEqual({
+        installed: true,
+        module: connection,
+      });
+    }
+  });
+
+  it("reads what `import * as` makes of a CommonJS file", () => {
+    class Queue {}
+    peers.usePassedPackages({ bull: { default: Queue } as object });
+
+    expect(peers.loadOptionalPeer("bull")).toEqual({
+      installed: true,
+      module: Queue,
+    });
+  });
+
+  it("names the file that is missing when another of the package was passed", () => {
+    peers.usePassedPackages({ "bundled/lib/one": connection } as object);
+
+    expect(peers.loadOptionalPeer("bundled", "bundled/lib/two.js")).toEqual({
+      installed: true,
+      module: undefined,
+      error: new Error(
+        '"bundled/lib/two" is not in the "packages" passed to ObserveModule',
+      ),
+    });
+    expect(peers.loadOptionalPeer("bundled-other")).toEqual({
+      installed: false,
+    });
+  });
+
+  it("looks up what was not passed as before", () => {
+    peers.usePassedPackages({ pg: undefined });
+    peers.usePassedPackages();
+
+    expect(peers.hasPassedPackages()).toBe(false);
+    expect(peers.loadOptionalPeer("pg")).toEqual({
+      installed: true,
+      module: expect.objectContaining({ Client: expect.any(Function) }),
+    });
+  });
+});
+
 describe("loadAsResolvedBy", () => {
   it("loads a module the way another installed package resolves it", () => {
     const viaMongoose = loadAsResolvedBy<{ version: string }>(
