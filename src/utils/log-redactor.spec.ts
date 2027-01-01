@@ -457,6 +457,9 @@ describe("LogRedactor", () => {
       ["headers before a colon", `${"cookie: a ".repeat(30_000)}:`],
       ["headers opening a list", "cookie: [".repeat(30_000)],
       ["headers opening a quote", 'cookie: a="'.repeat(30_000)],
+      ["listed names", '"cookie",'.repeat(30_000)],
+      ["listed names opening lists", '"cookie",["token",['.repeat(30_000)],
+      ["a listed name before blanks", `"cookie"${" ".repeat(300_000)}`],
       ["headers opening a quote each", 'cookie: a="b" "'.repeat(30_000)],
       ["headers opening an escaped quote", 'cookie: a=\\"b'.repeat(30_000)],
       ["headers opening JSON", 'cookie: a={"'.repeat(30_000)],
@@ -620,6 +623,78 @@ describe("LogRedactor", () => {
         "// cookie: [REDACTED]",
         'const d = "cookie: [REDACTED]" + sid + "]";',
       ]);
+    });
+  });
+
+  describe("headers listed as names and values", () => {
+    const pairs = [
+      ["Host", "a.b"],
+      ["Cookie", "sid=s3cr3t; b=s3cr3t"],
+      ["Authorization", "ApiKey s3cr3t-1"],
+      ["X-Api-Key", "s3cr3t1"],
+      ["Set-Cookie", 'sid="s3cr3t"; Path=/s3cr3t'],
+      ["Accept", "*/*"],
+    ];
+    const forms: [string, unknown][] = [
+      ["rawHeaders", { rawHeaders: pairs.flat() }],
+      ["entries", pairs],
+      ["entries with a list", [...pairs, ["set-cookie", ["a=s3cr3t", "b=c"]]]],
+      ["name and value", pairs.map(([name, value]) => ({ name, value }))],
+      ["key and value", pairs.map(([key, value]) => ({ key, value }))],
+    ];
+
+    it.each(forms)("masks the values in a message: %s", (_, value) => {
+      for (const text of [
+        inspect(value),
+        inspect(value, { breakLength: Infinity }),
+        JSON.stringify(value),
+        JSON.stringify(value, null, 2),
+        JSON.stringify(JSON.stringify(value)),
+        JSON.stringify(JSON.stringify(value, null, 2)),
+        inspect({ json: JSON.stringify(value) }),
+      ]) {
+        const output = redactor.redactMessage(text);
+        expect(output).not.toContain("s3cr3t");
+        expect(output).toContain("a.b");
+        expect(output).toContain("X-Api-Key");
+        expect(output).toContain("*/*");
+      }
+    });
+
+    it.each(forms)("masks the values in attributes: %s", (_, value) => {
+      const output = JSON.stringify(redactor.redactAttributes({ value }));
+      expect(output).not.toContain("s3cr3t");
+      expect(output).toContain("a.b");
+      expect(output).toContain("X-Api-Key");
+      expect(output).toContain("*/*");
+    });
+
+    it("masks a header set in source", () => {
+      expect(
+        redactor.redactSource([
+          'req.set("Cookie", "sid=s3cr3t").set("Authorization", token);',
+          "headers.append('x-api-key', 's3cr3t1');",
+        ]),
+      ).toEqual([
+        'req.set("Cookie", [REDACTED]).set("Authorization", token);',
+        "headers.append('x-api-key', [REDACTED]);",
+      ]);
+    });
+
+    it("keeps names listed on their own", () => {
+      for (const value of [
+        { allowedHeaders: ["Authorization", "Content-Type", "X-Api-Key"] },
+        { allowedHeaders: ["X-Api-Key", "X-B3-TraceId", "Content-MD5"] },
+        { vary: ["Cookie", "Origin"] },
+        { fields: ["username", "password", "address1"] },
+        { in: "cookie", id2: "b1", value: "" },
+        { name: "session-token", value: 12 },
+      ]) {
+        const json = JSON.stringify(value);
+        expect(redactor.redactMessage(json)).toBe(json);
+        expect(redactor.redactMessage(inspect(value))).toBe(inspect(value));
+        expect(redactor.redactAttributes(value)).toEqual(value);
+      }
     });
   });
 

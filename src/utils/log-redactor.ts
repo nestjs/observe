@@ -1054,6 +1054,100 @@ function readBracketed(text: string, at: number): number {
   return text.length;
 }
 
+/**
+ * A quoted name with its value listed behind it rather than assigned to it, up
+ * to where that value opens: `'Cookie', 'sid=x'` in the `rawHeaders` of a
+ * printed request, `["set-cookie", ["sid=x"]]`, `"name":"Cookie","value":"x"`.
+ * Line breaks between the two may be escaped ones.
+ */
+const LISTED_NAME =
+  /(?<!\\)(\\*["'])([A-Za-z][\w-]{1,63})\1(?:\s|\\+[nrt])*,(?:\s|\\+[nrt])*((?:\\*["'])?value(?:\\*["'])?\s*:\s*)?(?=\\*["']|\[)/g;
+
+/**
+ * What is listed behind a header's name without being its value, but one more
+ * name: `allowedHeaders: ['Authorization', 'Accept']`.
+ */
+const HEADER_NAME = /^(?:[a-z-]*|(?:x|content|sec)-[a-z\d-]{1,40})$/i;
+
+/**
+ * Whether the value of a credential called `name` may be listed right behind
+ * it. Names are listed on their own as well, the fields of a form among them,
+ * so only a header's counts.
+ */
+function isHeaderName(name: string): boolean {
+  return name.includes("-") || HEADER_KEY.test(name.toLowerCase());
+}
+
+/** Masks the values `LISTED_NAME` finds, where the name is a credential's. */
+function listedValueRule(
+  isSensitiveKey: SensitiveKeyMatcher,
+  checkEveryKey: boolean,
+  inSource: boolean,
+): ScanRule {
+  return {
+    scan: (text, mask) => {
+      // As in `keyValueRule`: most lines name no credential at all.
+      if (!checkEveryKey && !KEY_STEMS.test(text)) {
+        return text;
+      }
+      const candidate = new RegExp(LISTED_NAME.source, "g");
+      let output = "";
+      let copiedTo = 0;
+      let match: RegExpExecArray | null;
+      while ((match = candidate.exec(text))) {
+        const [whole, , name, valueKey] = match;
+        const at = match.index + whole.length;
+        // The next name may be what stands where a value would.
+        candidate.lastIndex = at;
+        const isList = text[at] === "[";
+        if (
+          (!valueKey && !isHeaderName(name)) ||
+          !isSensitiveKey(name) ||
+          (isList && inSource)
+        ) {
+          continue;
+        }
+        const end = isList ? readBracketed(text, at) : endOfListed(text, at);
+        const value = isList
+          ? text.slice(at, end)
+          : text.slice(at, end).replace(/^\\*["']|\\*["']$/g, "");
+        if (
+          value === "" ||
+          (!valueKey && HEADER_NAME.test(value)) ||
+          // `"type":"cookie","id2":5` - the next key.
+          (!valueKey && /^\s*:/.test(text.slice(end, end + 8)))
+        ) {
+          continue;
+        }
+        output += text.slice(copiedTo, at) + mask(text.slice(at, end));
+        copiedTo = end;
+        candidate.lastIndex = end;
+      }
+      return copiedTo === 0 ? text : output + text.slice(copiedTo);
+    },
+  };
+}
+
+/**
+ * Where the string opening at `at` ends, past a closing quote written as its
+ * first is. One behind fewer backslashes closes the string around it, and one
+ * never closed ends with its line.
+ */
+function endOfListed(text: string, at: number): number {
+  const open = runUntil(text, at, /[^\\]/);
+  const quote = text[open];
+  const level = open - at;
+  let end = open + 1;
+  while (end < text.length && !/[\r\n]/.test(text[end])) {
+    const runEnd = runUntil(text, end, /[^\\]/);
+    if (text[runEnd] === quote && runEnd - end <= level) {
+      return runEnd - end === level ? runEnd + 1 : end;
+    }
+    end = runEnd + 1;
+  }
+  return Math.min(end, text.length);
+}
+
 function buildDefaultRules(
   isSensitiveKey: SensitiveKeyMatcher,
   configuredKeys: ReadonlySet<string>,
@@ -1102,6 +1196,8 @@ function buildDefaultRules(
         /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=%-]{8}[A-Za-z0-9._~+/=%-]*(?![A-Za-z0-9._~+/=%-]|[ \t]*:)/gi,
       replace: (replacement, scheme) => `${scheme} ${replacement}`,
     },
+    // Before the key=value rule, which would take a cookie's own pairs apart.
+    listedValueRule(isSensitiveKey, configuredKeys.size > 0, literalValuesOnly),
     // The scheme-prefixed form already masked above collapses here into one
     // `[REDACTED]` under an `Authorization` key, rather than two stacked.
     keyValueRule(isSensitiveKey, configuredKeys, literalValuesOnly),
@@ -1270,6 +1366,7 @@ export class LogRedactor {
   private readonly matchesSensitiveKey: SensitiveKeyMatcher;
   private readonly replacement: string;
   private readonly redactCards: boolean;
+  private readonly hasConfiguredKeys: boolean;
 
   constructor(options: RedactionOptions = {}) {
     this.replacement = options.replacement ?? DEFAULT_REPLACEMENT;
@@ -1277,6 +1374,7 @@ export class LogRedactor {
     this.matchesSensitiveKey = createSensitiveKeyMatcher(options.keys);
 
     const configuredKeys = new Set([...(options.keys ?? [])].map(normaliseKey));
+    this.hasConfiguredKeys = configuredKeys.size > 0;
     const defaults =
       options.useDefaultPatterns === false
         ? []
@@ -1385,22 +1483,58 @@ export class LogRedactor {
       return this.isCardNumber(value) ? this.replacement : value;
     }
     if (Array.isArray(value)) {
-      return value.map((item) => this.redactValue(item, depth + 1));
+      return value.map((item, i) =>
+        i > 0 && this.isListedValue(value[i - 1], item)
+          ? this.replacement
+          : this.redactValue(item, depth + 1),
+      );
     }
     if (value && typeof value === "object") {
+      const entries = Object.entries(value as Record<string, unknown>);
+      const named = (value as { value?: unknown }).value;
+      // `{ name: "Cookie", value: "sid=x" }`. A number is a measurement.
+      const masksValue =
+        ((typeof named === "string" && named !== "") ||
+          (typeof named === "object" && named !== null)) &&
+        entries.some(
+          ([key, item]) => key !== "value" && this.isCredentialName(item),
+        );
       return Object.fromEntries(
-        Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+        entries.map(([key, item]) => [
           this.redactKey(key),
           // A sensitive key masks its value whatever the shape - an object under
           // `credentials` is exactly what must not be walked into and partially
           // preserved.
-          this.matchesSensitiveKey(key.includes("\x1b") ? stripAnsi(key) : key)
+          this.matchesSensitiveKey(
+            key.includes("\x1b") ? stripAnsi(key) : key,
+          ) ||
+          (masksValue && key === "value")
             ? this.replacement
             : this.redactValue(item, depth + 1),
         ]),
       );
     }
     return value;
+  }
+
+  /** Whether `item` is the value of the header named before it in a list. */
+  private isListedValue(name: unknown, item: unknown): boolean {
+    return (
+      (typeof item === "string"
+        ? !HEADER_NAME.test(item)
+        : Array.isArray(item)) &&
+      this.isCredentialName(name) &&
+      isHeaderName(name)
+    );
+  }
+
+  private isCredentialName(value: unknown): value is string {
+    return (
+      typeof value === "string" &&
+      /^[A-Za-z][\w-]{1,63}$/.test(value) &&
+      (this.hasConfiguredKeys || KEY_STEMS.test(value)) &&
+      this.matchesSensitiveKey(value)
+    );
   }
 
   /**
