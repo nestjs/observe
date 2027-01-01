@@ -241,7 +241,8 @@ const HEADER_KEY = /(?:authorization|cookie)$/;
 const BARE_VALUE_END = /[\s,;&}"']/;
 /**
  * Where a header value ends: the line, a quote, or the object it sits in. Not
- * a comma - a Digest credential is a list of them.
+ * a comma - a Digest credential is a list of them. A quote or brace of the
+ * header's own does not end it (see `endOfHeader`).
  */
 const HEADER_VALUE_END = /[\r\n"'\\}]/;
 const SCHEME_WORD = /^(?:bearer|basic|token)$/i;
@@ -325,6 +326,7 @@ function keyValueRule(
       // Kept until the scan passes it, so a string or comment holding many
       // values is read for its end once.
       const spanEnds = textAt && new Map<SourceSpan, number>();
+      const names: NameRun = { end: -1 };
       let output = "";
       let copiedTo = 0;
       let match: RegExpExecArray | null;
@@ -403,11 +405,14 @@ function keyValueRule(
             continue;
           }
           let spanEnd = spanEnds?.get(within) ?? -1;
-          if ((first === "{" || first === "[") && spanEnd <= valueStart) {
+          if (
+            (header || first === "{" || first === "[") &&
+            spanEnd <= valueStart
+          ) {
             spanEnd = endOfSpan(text, valueStart, within);
             spanEnds?.set(within, spanEnd);
           }
-          const end = readBareInText(text, valueStart, header, spanEnd);
+          const end = readBareInText(text, valueStart, header, spanEnd, names);
           if (end !== -1) {
             output += text.slice(copiedTo, valueStart);
             output += mask(text.slice(valueStart, end));
@@ -416,7 +421,13 @@ function keyValueRule(
           }
           continue;
         }
-        const valueEnd = readValue(text, valueStart, literalValuesOnly, header);
+        const valueEnd = readValue(
+          text,
+          valueStart,
+          literalValuesOnly,
+          header,
+          names,
+        );
         if (valueEnd === -1) {
           continue;
         }
@@ -428,6 +439,16 @@ function keyValueRule(
       return copiedTo === 0 ? text : output + text.slice(copiedTo);
     },
   };
+}
+
+/**
+ * The last run of text read as a bare value and found to end in a colon, so to
+ * be names and no value. Every name in such a run has the rest of it behind
+ * its own colon, which would otherwise be read again for each:
+ * `token:token:token:`.
+ */
+interface NameRun {
+  end: number;
 }
 
 /**
@@ -526,6 +547,7 @@ function readBareInText(
   at: number,
   header: boolean,
   spanEnd: number,
+  names: NameRun,
 ): number {
   if (text[at] === "{" || text[at] === "[") {
     // Read no further than the string or comment it is written in.
@@ -534,23 +556,38 @@ function readBareInText(
       ? readHeader(span, at)
       : runUntil(span, readBracketed(span, at), BARE_VALUE_END);
   }
-  const stop = header ? HEADER_VALUE_END : BARE_VALUE_END;
+  if (header) {
+    const end = endOfHeader(text, at, spanEnd, true);
+    return end === at ? -1 : end;
+  }
+  if (at < names.end) {
+    return -1;
+  }
   let end = at;
-  while (end < text.length) {
-    const char = text[end];
-    if (
-      stop.test(char) ||
-      char === "\n" ||
-      char === "`" ||
-      (char === "$" && text[end + 1] === "{") ||
-      (char === "*" && text[end + 1] === "/")
-    ) {
-      break;
-    }
+  while (
+    end < text.length &&
+    !BARE_VALUE_END.test(text[end]) &&
+    !endsSourceText(text, end)
+  ) {
     end++;
   }
-  // Nothing, or the next pair's key.
-  return end === at || text[end - 1] === ":" ? -1 : end;
+  if (text[end - 1] === ":") {
+    // Nothing, or the next pair's key.
+    names.end = end;
+    return -1;
+  }
+  return end === at ? -1 : end;
+}
+
+/** Whether the text a frame of source quotes stops at `at`, whatever is in it. */
+function endsSourceText(text: string, at: number): boolean {
+  const char = text[at];
+  return (
+    char === "\n" ||
+    char === "`" ||
+    (char === "$" && text[at + 1] === "{") ||
+    (char === "*" && text[at + 1] === "/")
+  );
 }
 
 /** Where the string, template literal or comment that `at` sits in ends. */
@@ -677,6 +714,7 @@ function readValue(
   at: number,
   literalValuesOnly: boolean,
   header: boolean,
+  names: NameRun,
 ): number {
   const first = text[at];
   if (first === undefined) {
@@ -697,9 +735,16 @@ function readValue(
   } else if (bracket !== -1) {
     end = readBracketed(text, bracket);
   } else {
+    if (at < names.end) {
+      return -1;
+    }
     end = runUntil(text, at, BARE_VALUE_END);
-    if (end === at || text[end - 1] === ":") {
+    if (text[end - 1] === ":") {
       // Nothing, or the next pair's key: `currentPassword: newPassword: x`.
+      names.end = end;
+      return -1;
+    }
+    if (end === at) {
       return -1;
     }
     if (SCHEME_WORD.test(text.slice(at, end)) && /[ \t]/.test(text[end])) {
@@ -740,13 +785,124 @@ function readValue(
 function readHeader(text: string, at: number): number {
   const bracket = structureAt(text, at);
   if (bracket === -1) {
-    return runUntil(text, at, HEADER_VALUE_END);
+    return endOfHeader(text, at, text.length, false);
   }
   const end = readBracketed(text, bracket);
   AFTER_STRUCTURE.lastIndex = end;
   return AFTER_STRUCTURE.test(text)
     ? end
-    : runUntil(text, end, HEADER_VALUE_END);
+    : endOfHeader(text, end, text.length, false);
+}
+
+/**
+ * Where a header value written without quotes around it ends, no further than
+ * `limit`.
+ *
+ * Nothing in a message shows whether a quote is the header's own or closes the
+ * string the header is written in, but for where it stands. A header has its
+ * quotes right behind a `=` - `sid="x"`, `Digest username="x", response="y"` -
+ * or in the JSON some cookies hold, `prefs={"a":"b"}`. Any other ends it.
+ */
+function endOfHeader(
+  text: string,
+  at: number,
+  limit: number,
+  inSource: boolean,
+): number {
+  // Of the brackets opened right behind a `=`, and of those inside them.
+  let depth = 0;
+  let previous = "";
+  let end = at;
+  const isOver = (i: number) =>
+    i >= limit || (inSource && endsSourceText(text, i));
+  while (!isOver(end)) {
+    const char = text[end];
+    if (isBlank(char)) {
+      end++;
+      continue;
+    }
+    if (char === '"' || char === "'" || char === "\\") {
+      const ownQuote =
+        previous === "=" || (depth > 0 && /[{[:,]/.test(previous));
+      const quotedEnd = ownQuote
+        ? endOfQuotedPart(text, end, limit, inSource)
+        : -1;
+      if (quotedEnd === -1) {
+        return end;
+      }
+      end = quotedEnd;
+      previous = '"';
+      continue;
+    }
+    if ((char === "{" || char === "[") && (depth > 0 || previous === "=")) {
+      depth++;
+    } else if ((char === "}" || char === "]") && depth > 0) {
+      depth--;
+    } else if (HEADER_VALUE_END.test(char)) {
+      return end;
+    }
+    previous = char;
+    end++;
+  }
+  return end;
+}
+
+/**
+ * Where the quoted part of a header that opens at `at` ends, past its closing
+ * quote, or -1 when the quote there is the one closing the string around the
+ * header: `"Basic dTpw=="}`.
+ *
+ * Inside a string the header's quotes are escaped, `\"x\"`, and once more for
+ * every string around that one: 1, 3, 7 backslashes, or 2 where `util.inspect`
+ * printed the JSON. The part is closed by a quote written as its first was, has
+ * its own quotes behind more of them, and is cut off by one behind fewer or by
+ * the end of the line.
+ */
+function endOfQuotedPart(
+  text: string,
+  at: number,
+  limit: number,
+  inSource: boolean,
+): number {
+  const open = runUntil(text, at, /[^\\]/);
+  const quote = text[open];
+  const level = open - at;
+  if (quote !== '"' && quote !== "'") {
+    return -1;
+  }
+  const isOver = (i: number) =>
+    i >= limit || (inSource && endsSourceText(text, i));
+  let end = open + 1;
+  const first = text[end];
+  if (
+    isOver(end) ||
+    // What follows a string that ended, which no cookie or parameter has first.
+    /[\s,;}\])>|]/.test(first) ||
+    ((first === '"' || first === "'") && (level > 0 || first !== quote)) ||
+    (first === "\\" && /[nrt]/.test(text[runUntil(text, end, /[^\\]/)]))
+  ) {
+    return -1;
+  }
+  while (!isOver(end) && !/[\r\n]/.test(text[end])) {
+    const runEnd = runUntil(text, end, /[^\\]/);
+    if (text[runEnd] !== quote) {
+      end = runEnd + 1;
+      continue;
+    }
+    const escapes = runEnd - end;
+    // `"a\\"`: the last character is a backslash, and the quote closes.
+    const closes =
+      escapes === level ||
+      (escapes % (2 * (level + 1)) === level && !/\w/.test(text[runEnd + 1]));
+    if (closes) {
+      return runEnd + 1;
+    }
+    if (escapes < level) {
+      return end;
+    }
+    end = runEnd + 1;
+  }
+  return Math.min(end, limit);
 }
 
 /**
