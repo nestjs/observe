@@ -1055,13 +1055,121 @@ function readBracketed(text: string, at: number): number {
 }
 
 /**
+ * A command's option that takes a value. `--no-password` and docker's
+ * `--password-stdin` take none: what follows is the command's next argument.
+ */
+const OPTION_NAME = String.raw`--(?!no-|[\w-]*-stdin\b)([A-Za-z][\w-]{1,63})`;
+
+/**
+ * An option with its value behind a blank: `mongodump --password x`. Or what
+ * says that the rest of the line is a command: the message and the `cmd` of a
+ * failed `exec`.
+ */
+const OPTION = new RegExp(
+  String.raw`\n|\bCommand failed\b|\bcmd["']?:|${TOKEN_START}${OPTION_NAME}(?=[ \t])`,
+  "g",
+);
+
+/**
+ * What is no value behind an option: the next one, `<password>`, `| gzip`, a
+ * comment, the `\` a command goes on behind.
+ */
+const NO_OPTION_VALUE = /-|[|&;<>]|(?:[#\\]|[=:]+)(?:\s|$)|\[[^\]\s]*\]/y;
+
+/**
+ * A word as a sentence or a command's help has one: `use --password to`,
+ * `--password string`, `--password PASSWORD`.
+ */
+const PLAIN_WORD = /^\(?(?:[a-z]+|[A-Z][a-z]*|[A-Z_]+)[.,:;!?)\]]*$/;
+
+/** An option's value in source, where a `${...}` or a string's end is code. */
+const SOURCE_OPTION_VALUE =
+  /(\\?["'])(?!\+)(?:(?!\$\{)[^\s"'`\\])+\1|(?:(?!\$\{)[^\s"'`\\])+/y;
+
+/**
+ * Masks the value of an option named as a credential, as the message of a
+ * failed `execFile` quotes one. With a `=` between them the key=value rule does.
+ *
+ * A blank is also what follows a name in a sentence, so a plain word is a
+ * value only on a line known to be a command.
+ */
+function optionRule(
+  isSensitiveKey: SensitiveKeyMatcher,
+  checkEveryKey: boolean,
+  inSource: boolean,
+): ScanRule {
+  return {
+    scan: (text, mask) => {
+      // As in `keyValueRule`: most lines name no credential at all.
+      if (!text.includes("--") || (!checkEveryKey && !KEY_STEMS.test(text))) {
+        return text;
+      }
+      const candidate = new RegExp(OPTION.source, "g");
+      let isCommand = false;
+      let output = "";
+      let copiedTo = 0;
+      let match: RegExpExecArray | null;
+      while ((match = candidate.exec(text))) {
+        const name = match[1];
+        if (name === undefined) {
+          isCommand = match[0] !== "\n";
+          continue;
+        }
+        if (!isSensitiveKey(name)) {
+          continue;
+        }
+        const at = skipBlanks(text, match.index + match[0].length);
+        const end = endOfOptionValue(text, at, inSource);
+        if (
+          end === at ||
+          (!isCommand && PLAIN_WORD.test(text.slice(at, end)))
+        ) {
+          continue;
+        }
+        output += text.slice(copiedTo, at) + mask(text.slice(at, end));
+        copiedTo = end;
+        candidate.lastIndex = end;
+      }
+      return copiedTo === 0 ? text : output + text.slice(copiedTo);
+    },
+  };
+}
+
+/** Where the value of an option ends, or `at` when there is none. */
+function endOfOptionValue(text: string, at: number, inSource: boolean): number {
+  NO_OPTION_VALUE.lastIndex = at;
+  if (NO_OPTION_VALUE.test(text)) {
+    return at;
+  }
+  if (inSource) {
+    SOURCE_OPTION_VALUE.lastIndex = at;
+    return SOURCE_OPTION_VALUE.test(text) ? SOURCE_OPTION_VALUE.lastIndex : at;
+  }
+  const open = runUntil(text, at, /[^\\]/);
+  if (text[open] === '"' || text[open] === "'") {
+    // A quote with one of these behind it closes the string around the command.
+    return /[\s,;}\])>|]/.test(text[open + 1] ?? " ")
+      ? at
+      : endOfListed(text, at);
+  }
+  const end = runUntil(text, at, /[\s"'`]/);
+  // `\"mongodump --password x\"`: the escape is the closing quote's.
+  return /["']/.test(text[end] ?? "")
+    ? at + text.slice(at, end).replace(/\\+$/, "").length
+    : end;
+}
+
+/**
  * A quoted name with its value listed behind it rather than assigned to it, up
  * to where that value opens: `'Cookie', 'sid=x'` in the `rawHeaders` of a
- * printed request, `["set-cookie", ["sid=x"]]`, `"name":"Cookie","value":"x"`.
+ * printed request, `["set-cookie", ["sid=x"]]`, `"name":"Cookie","value":"x"`,
+ * `'--password', 'x'` in the `spawnargs` of a failed `spawn`.
  * Line breaks between the two may be escaped ones.
  */
-const LISTED_NAME =
-  /(?<!\\)(\\*["'])([A-Za-z][\w-]{1,63})\1(?:\s|\\+[nrt])*,(?:\s|\\+[nrt])*((?:\\*["'])?value(?:\\*["'])?\s*:\s*)?(?=\\*["']|\[)/g;
+const LISTED_NAME = new RegExp(
+  String.raw`(?<!\\)(\\*["'])(?:${OPTION_NAME}|([A-Za-z][\w-]{1,63}))\1(?:\s|\\+[nrt])*,(?:\s|\\+[nrt])*((?:\\*["'])?value(?:\\*["'])?\s*:\s*)?(?=\\*["']|\[)`,
+  "g",
+);
 
 /**
  * What is listed behind a header's name without being its value, but one more
@@ -1077,6 +1185,9 @@ const HEADER_NAME = /^(?:[a-z-]*|(?:x|content|sec)-[a-z\d-]{1,40})$/i;
 function isHeaderName(name: string): boolean {
   return name.includes("-") || HEADER_KEY.test(name.toLowerCase());
 }
+
+/** An option listed in an attribute: `["--password", "x"]`. */
+const LISTED_OPTION = new RegExp(`^${OPTION_NAME}$`);
 
 /** Masks the values `LISTED_NAME` finds, where the name is a credential's. */
 function listedValueRule(
@@ -1095,13 +1206,14 @@ function listedValueRule(
       let copiedTo = 0;
       let match: RegExpExecArray | null;
       while ((match = candidate.exec(text))) {
-        const [whole, , name, valueKey] = match;
+        const [whole, , option, listed, valueKey] = match;
+        const name = option ?? listed;
         const at = match.index + whole.length;
         // The next name may be what stands where a value would.
         candidate.lastIndex = at;
         const isList = text[at] === "[";
         if (
-          (!valueKey && !isHeaderName(name)) ||
+          (!valueKey && !option && !isHeaderName(name)) ||
           !isSensitiveKey(name) ||
           (isList && inSource)
         ) {
@@ -1113,7 +1225,10 @@ function listedValueRule(
           : text.slice(at, end).replace(/^\\*["']|\\*["']$/g, "");
         if (
           value === "" ||
-          (!valueKey && HEADER_NAME.test(value)) ||
+          // `.option("--password", "the password to use")`, and the next option.
+          (option &&
+            (value.startsWith("-") || (inSource && /\s/.test(value)))) ||
+          (!valueKey && !option && HEADER_NAME.test(value)) ||
           // `"type":"cookie","id2":5` - the next key.
           (!valueKey && /^\s*:/.test(text.slice(end, end + 8)))
         ) {
@@ -1198,6 +1313,7 @@ function buildDefaultRules(
     },
     // Before the key=value rule, which would take a cookie's own pairs apart.
     listedValueRule(isSensitiveKey, configuredKeys.size > 0, literalValuesOnly),
+    optionRule(isSensitiveKey, configuredKeys.size > 0, literalValuesOnly),
     // The scheme-prefixed form already masked above collapses here into one
     // `[REDACTED]` under an `Authorization` key, rather than two stacked.
     keyValueRule(isSensitiveKey, configuredKeys, literalValuesOnly),
@@ -1517,8 +1633,19 @@ export class LogRedactor {
     return value;
   }
 
-  /** Whether `item` is the value of the header named before it in a list. */
+  /** Whether `item` is the value of the header or option named before it. */
   private isListedValue(name: unknown, item: unknown): boolean {
+    const option =
+      typeof name === "string" && name.startsWith("--")
+        ? LISTED_OPTION.exec(name)?.[1]
+        : undefined;
+    if (option !== undefined) {
+      return (
+        typeof item === "string" &&
+        !item.startsWith("-") &&
+        this.isCredentialName(option)
+      );
+    }
     return (
       (typeof item === "string"
         ? !HEADER_NAME.test(item)
