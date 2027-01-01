@@ -253,6 +253,19 @@ describe("normalizeUsage", () => {
     ).toEqual({ inputTokens: 3, outputTokens: 4 });
   });
 
+  it("adds the thoughts to the output of Gemini's Interactions API", () => {
+    expect(
+      normalizeUsage({
+        total_tokens: 1983,
+        total_input_tokens: 22,
+        total_cached_tokens: 16,
+        total_output_tokens: 590,
+        total_tool_use_tokens: 198,
+        total_thought_tokens: 1173,
+      }),
+    ).toEqual({ inputTokens: 22, outputTokens: 1763, cachedInputTokens: 16 });
+  });
+
   it("ignores what is not a count", () => {
     expect(normalizeUsage(null)).toEqual({});
     expect(
@@ -296,6 +309,36 @@ describe("JsonUsageReader", () => {
       model: "claude-sonnet-4-5",
       inputTokens: 900,
       outputTokens: 64000,
+    });
+  });
+
+  it("reads the usage a large reply of Gemini's Interactions API starts with", () => {
+    const reader = new JsonUsageReader();
+    feed(
+      reader,
+      JSON.stringify({
+        id: "v1_abc",
+        status: "completed",
+        usage: {
+          total_input_tokens: 7,
+          total_cached_tokens: 0,
+          total_output_tokens: 1290,
+          total_thought_tokens: 32,
+        },
+        steps: [
+          {
+            type: "model_output",
+            content: [{ type: "image", data: "x".repeat(3 * 1024 * 1024) }],
+          },
+        ],
+        model: "gemini-3-pro-image",
+      }),
+      256 * 1024,
+    );
+    expect(reader.finish()).toEqual({
+      inputTokens: 7,
+      outputTokens: 1322,
+      cachedInputTokens: 0,
     });
   });
 
@@ -438,6 +481,30 @@ describe("SseUsageReader", () => {
       model: "gemini-2.5-flash",
       inputTokens: 9,
       outputTokens: 14,
+    });
+  });
+
+  it("reads the last event of Gemini's Interactions API", () => {
+    const reader = new SseUsageReader();
+    feed(
+      reader,
+      [
+        `event: interaction.created`,
+        `data: {"interaction":{"id":"v1_abc","status":"in_progress","object":"interaction","model":"gemini-2.5-flash"},"event_type":"interaction.created"}`,
+        ``,
+        `event: step.delta`,
+        `data: {"index":1,"delta":{"text":"Hi","type":"text"},"event_type":"step.delta"}`,
+        ``,
+        `event: interaction.completed`,
+        `data: {"interaction":{"id":"v1_abc","status":"completed","usage":{"total_tokens":148,"total_input_tokens":7,"total_cached_tokens":0,"total_output_tokens":26,"total_tool_use_tokens":0,"total_thought_tokens":115},"object":"interaction","model":"gemini-2.5-flash"},"event_type":"interaction.completed"}`,
+        ``,
+      ].join("\n"),
+    );
+    expect(reader.finish()).toEqual({
+      model: "gemini-2.5-flash",
+      inputTokens: 7,
+      outputTokens: 141,
+      cachedInputTokens: 0,
     });
   });
 
