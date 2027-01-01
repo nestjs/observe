@@ -120,6 +120,84 @@ describe("LogRedactor", () => {
       ).toBe("Cookie: [REDACTED]");
     });
 
+    describe("with quotes of its own", () => {
+      const cookies = 'sid="s3cr3t"; theme=dark';
+
+      it.each([
+        ["Cookie", cookies],
+        ["Cookie", 'theme=dark; sid="s3cr3t"'],
+        ["Cookie", "sid='s3cr3t'; theme=dark"],
+        ["Cookie", 'sid=""; b="s3cr3t"; c'],
+        ["Cookie", 'sid="a \\"s3cr3t\\" b"; c=s3cr3t'],
+        ["Cookie", 'prefs={"a":"b","c":["d", {"e":1}]}; sid=s3cr3t'],
+        ["Set-Cookie", 'sid="s3cr3t"; Path=/; HttpOnly'],
+        ["Authorization", 'Digest username="bob", response="s3cr3t"'],
+        ["Authorization", 'Digest username = "bob", response = "s3cr3t"'],
+        // Cut short: what there is of the value is masked.
+        ["Cookie", 'theme=dark; sid="s3cr'],
+      ])("masks the whole value: %s: %s", (name, value) => {
+        const line = `${name}: ${value}`;
+        const masked = `${name}: [REDACTED]`;
+
+        expect(redactor.redactMessage(line)).toBe(masked);
+        expect(redactor.redactMessage(`${line}\r\nHost: a.b`)).toBe(
+          `${masked}\r\nHost: a.b`,
+        );
+        // At each depth of strings, the text behind the header is kept.
+        const json = { msg: line, user: "bob" };
+        const maskedJson = JSON.stringify({ msg: masked, user: "bob" });
+        expect(redactor.redactMessage(JSON.stringify(json))).toBe(maskedJson);
+        expect(
+          redactor.redactMessage(JSON.stringify(JSON.stringify(json))),
+        ).toBe(JSON.stringify(maskedJson));
+        // JSON as util.inspect prints it, its backslashes escaped once more.
+        const printed = inspect({ json: JSON.stringify(json), a: 1 });
+        const output = redactor.redactMessage(printed);
+        expect(output).not.toContain("s3cr");
+        expect(output).toContain('"user":"bob"');
+      });
+
+      it("keeps what follows the string a header is written in", () => {
+        for (const line of [
+          '{"msg":"authorization: Basic dTpw==","user":"bob"}',
+          '{"msg":"authorization: Basic dTpw==", "user":"bob"}',
+          '{"msg":"cookie: a=","b":{"user":"bob"}}',
+          '["cookie: a="] user "bob"',
+          'msg="authorization: Basic dTpw==" user="bob"',
+          '<h name="cookie: a=">bob</h> "x"',
+          "curl -H 'Authorization: Basic dTpw==' 'https://bob'",
+          JSON.stringify(
+            JSON.stringify({ b: { msg: "cookie: a=" }, user: "bob" }, null, 2),
+          ),
+        ]) {
+          const output = redactor.redactMessage(line);
+          expect(output).toContain("[REDACTED]");
+          expect(output).toContain("bob");
+          expect(output).not.toContain("dTpw");
+        }
+      });
+
+      it("masks it in the strings and comments of source", () => {
+        expect(
+          redactor.redactSource([
+            `log('Cookie: ${cookies}', user);`,
+            `log(\`Cookie: ${cookies}\`, user);`,
+            String.raw`log("Cookie: sid=\"s3cr3t\"; a", user);`,
+            `// Cookie: ${cookies}`,
+            'log("Cookie: a=" + user + "b");',
+            'log(`Cookie: a="${user}"`);',
+          ]),
+        ).toEqual([
+          "log('Cookie: [REDACTED]', user);",
+          "log(`Cookie: [REDACTED]`, user);",
+          'log("Cookie: [REDACTED]", user);',
+          "// Cookie: [REDACTED]",
+          'log("Cookie: [REDACTED]" + user + "b");',
+          'log(`Cookie: [REDACTED]"${user}"`);',
+        ]);
+      });
+    });
+
     it("masks an Authorization header whatever its scheme", () => {
       for (const header of [
         "Authorization: ApiKey sk_live_9f3c1a7e2b4d",
@@ -375,7 +453,13 @@ describe("LogRedactor", () => {
       ["blanks before a name", (" ".repeat(200) + "key: ").repeat(1_000)],
       ["unclosed quoted names", '"api key '.repeat(30_000)],
       ["quoted names never opened", 'api b key": '.repeat(30_000)],
+      ["names before a colon", "token:".repeat(30_000)],
+      ["headers before a colon", `${"cookie: a ".repeat(30_000)}:`],
       ["headers opening a list", "cookie: [".repeat(30_000)],
+      ["headers opening a quote", 'cookie: a="'.repeat(30_000)],
+      ["headers opening a quote each", 'cookie: a="b" "'.repeat(30_000)],
+      ["headers opening an escaped quote", 'cookie: a=\\"b'.repeat(30_000)],
+      ["headers opening JSON", 'cookie: a={"'.repeat(30_000)],
       ["headers opening a list of strings", "cookie: ['".repeat(30_000)],
       ["headers behind a list", 'cookie: []x"'.repeat(30_000)],
       ["inspect prefixes left open", "token=[A ".repeat(30_000)],
