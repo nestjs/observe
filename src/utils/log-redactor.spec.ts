@@ -460,6 +460,11 @@ describe("LogRedactor", () => {
       ["listed names", '"cookie",'.repeat(30_000)],
       ["listed names opening lists", '"cookie",["token",['.repeat(30_000)],
       ["a listed name before blanks", `"cookie"${" ".repeat(300_000)}`],
+      ["options", "--password ".repeat(30_000)],
+      ["options opening a quote", '--password "x '.repeat(30_000)],
+      ["options opening escaped quotes", '--password \\"x '.repeat(30_000)],
+      ["an option before blanks", `--password${" ".repeat(300_000)}`],
+      ["an option with a long name", `--${"password-".repeat(30_000)}`],
       ["headers opening a quote each", 'cookie: a="b" "'.repeat(30_000)],
       ["headers opening an escaped quote", 'cookie: a=\\"b'.repeat(30_000)],
       ["headers opening JSON", 'cookie: a={"'.repeat(30_000)],
@@ -695,6 +700,114 @@ describe("LogRedactor", () => {
         expect(redactor.redactMessage(inspect(value))).toBe(inspect(value));
         expect(redactor.redactAttributes(value)).toEqual(value);
       }
+    });
+  });
+
+  describe("credentials passed to a command", () => {
+    it.each([
+      [
+        "Command failed: mongodump --username app --password Nightly-77 --db x",
+        "Command failed: mongodump --username app --password [REDACTED] --db x",
+      ],
+      // In a command that failed, a word is a value too. Not in what it wrote.
+      [
+        "Command failed: mongodump --password nightly\nuse --password to log in",
+        "Command failed: mongodump --password [REDACTED]\nuse --password to log in",
+      ],
+      [
+        "{ cmd: 'mongodump --password nightly --db x' }",
+        "{ cmd: 'mongodump --password [REDACTED] --db x' }",
+      ],
+      ["tool --password = Nightly-77", "tool --password = [REDACTED]"],
+      [
+        `docker exec db sh -c "mongodump --password Nightly-77"`,
+        `docker exec db sh -c "mongodump --password [REDACTED]"`,
+      ],
+      [
+        `connect --password "Nightly 77" --client-secret 'a b' --api-key k1`,
+        `connect --password [REDACTED] --client-secret [REDACTED] --api-key [REDACTED]`,
+      ],
+      [
+        String.raw`{"cmd":"sh -c \"x --password \\\"Nightly 77\\\" --token k1\""}`,
+        String.raw`{"cmd":"sh -c \"x --password [REDACTED] --token [REDACTED]\""}`,
+      ],
+    ])("masks the value behind a blank: %s", (line, expected) => {
+      expect(redactor.redactMessage(line)).toBe(expected);
+    });
+
+    it.each([
+      "use --password to set the password",
+      "--password string   Password for the registry (see --token)",
+      "--password   Password of the user, --token   (required)",
+      "error: option '--password <value>' argument missing",
+      "usage: tool [--auth MODE] [--token [value]]",
+      "mongodump --password --db orders",
+      "docker login --username app --password-stdin registry.example.com:5000",
+      "psql --no-password db1",
+      "tool --clear-credentials  # forgets them",
+      "tool --password | gzip",
+      "Command failed: tool --password",
+      "{ cmd: 'tool --password ', code: 1 }",
+      "max --tokens 4096",
+    ])("keeps: %s", (line) => {
+      expect(redactor.redactMessage(line)).toBe(line);
+    });
+
+    it("masks the value listed behind its option", () => {
+      const spawnargs = ["--username", "app", "--password", "nightly", "--db"];
+      const masked = [...spawnargs.slice(0, 3), "[REDACTED]", "--db"];
+      for (const print of [
+        inspect,
+        (value: unknown) => JSON.stringify(value),
+        (value: unknown) => JSON.stringify(value, null, 2),
+        (value: unknown) => JSON.stringify(JSON.stringify(value)),
+      ]) {
+        const output = redactor.redactMessage(print({ spawnargs }));
+        expect(output).not.toContain("nightly");
+        expect(output).toContain("--db");
+      }
+      expect(redactor.redactAttributes({ spawnargs })).toEqual({
+        spawnargs: masked,
+      });
+    });
+
+    it("keeps options listed without a value", () => {
+      for (const args of [
+        ["--token", "--api-key", "--password"],
+        ["login", "--password-stdin", "registry.example.com"],
+        ["--no-password", "orders"],
+      ]) {
+        const json = JSON.stringify(args);
+        expect(redactor.redactMessage(json)).toBe(json);
+        expect(redactor.redactAttributes({ args })).toEqual({ args });
+      }
+    });
+
+    it("masks a literal in source, and no code", () => {
+      const lines = [
+        'execSync("mongodump --password Nightly-77 --db orders");',
+        `execSync('mongodump --password "Nightly-77" --db orders');`,
+        'spawn("mongodump", ["--password", "nightly"]);',
+        "execSync(`mongodump --password ${password} --db orders`);",
+        `execSync("mongodump --password " + password + " --db orders");`,
+        `execSync('mongodump --password "'+password+'" --db orders');`,
+        "execSync('mongodump --password '+password+' --db orders');",
+        'spawn("mongodump", ["--password", password]);',
+        'program.option("--password", "the password to use");',
+      ];
+      expect(redactor.redactSource(lines)).toEqual([
+        'execSync("mongodump --password [REDACTED] --db orders");',
+        "execSync('mongodump --password [REDACTED] --db orders');",
+        'spawn("mongodump", ["--password", [REDACTED]]);',
+        ...lines.slice(3),
+      ]);
+    });
+
+    it("masks an option named by `keys`", () => {
+      const custom = new LogRedactor({ keys: ["pin"] });
+      expect(custom.redactMessage("unlock --pin 1234 --card 7")).toBe(
+        "unlock --pin [REDACTED] --card 7",
+      );
     });
   });
 
