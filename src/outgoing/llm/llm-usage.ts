@@ -57,6 +57,7 @@ function inputTokens(usage: Json): number | undefined {
   return (
     count(usage.prompt_tokens) ??
     count(usage.promptTokenCount) ??
+    count(usage.total_input_tokens) ??
     bedrockInputTokens(usage) ??
     anthropicInputTokens(usage) ??
     count(cohereBilledUnits(usage)?.input_tokens)
@@ -69,6 +70,7 @@ function outputTokens(usage: Json): number | undefined {
     count(usage.output_tokens) ??
     count(usage.outputTokens) ??
     sum(count(usage.candidatesTokenCount), count(usage.thoughtsTokenCount)) ??
+    sum(count(usage.total_output_tokens), count(usage.total_thought_tokens)) ??
     count(cohereBilledUnits(usage)?.output_tokens)
   );
 }
@@ -94,6 +96,7 @@ function cachedInputTokens(usage: Json): number | undefined {
     count(openAiTokenDetails(usage)?.cached_tokens) ??
     count(usage.cache_read_input_tokens) ??
     count(usage.cachedContentTokenCount) ??
+    count(usage.total_cached_tokens) ??
     count(usage.prompt_cache_hit_tokens) ??
     count(usage.cacheReadInputTokens)
   );
@@ -171,12 +174,13 @@ export function usageFromDocument(document: unknown): LlmUsage {
   }
   // OpenAI's Responses API streams `response.*` events around a nested
   // response object; Anthropic opens its stream with `message_start` around
-  // a nested message.
-  const nested = isObject(document.response)
-    ? document.response
-    : isObject(document.message)
-      ? document.message
-      : undefined;
+  // a nested message; Gemini's Interactions API opens and closes its own with
+  // events around the interaction.
+  const nested = [
+    document.response,
+    document.message,
+    document.interaction,
+  ].find(isObject);
   const source = nested ?? document;
   const usage = normalizeUsage(
     source.usage ??
@@ -202,7 +206,8 @@ const EDGE_BYTES = 32 * 1024;
  *
  * A larger body - a long completion, a batch of embeddings - is not kept: its
  * first and last 32 KB are, and the usage is matched out of those. Every
- * provider writes `usage` after the content and `model` before it.
+ * provider writes `usage` after the content and `model` before it, except
+ * Gemini's Interactions API, which does the opposite.
  *
  * The bytes are copied, not the chunks kept: a chunk object costs a few
  * hundred bytes of heap whatever it holds, and the sender decides how the
@@ -253,8 +258,8 @@ export class JsonUsageReader {
 
 /** Usage matched out of the two ends of a body too large to parse. */
 function usageFromEdges(head: string, tail: string): LlmUsage {
-  const number = (name: string) => {
-    const match = new RegExp(`"${name}"\\s*:\\s*(\\d+)`).exec(tail);
+  const number = (name: string, text = tail) => {
+    const match = new RegExp(`"${name}"\\s*:\\s*(\\d+)`).exec(text);
     return match ? { [name]: Number(match[1]) } : {};
   };
   const usage = normalizeUsage({
@@ -267,6 +272,10 @@ function usageFromEdges(head: string, tail: string): LlmUsage {
     ...number("cache_creation_input_tokens"),
     ...number("promptTokenCount"),
     ...number("candidatesTokenCount"),
+    ...number("total_input_tokens", head),
+    ...number("total_output_tokens", head),
+    ...number("total_thought_tokens", head),
+    ...number("total_cached_tokens", head),
   });
   const cached = /"cached_tokens"\s*:\s*(\d+)/.exec(tail);
   if (cached && usage.cachedInputTokens === undefined) {
